@@ -12,6 +12,7 @@ package:
     - either
     - exceptions
     - foldable-traversable
+    - integers
     - lists
     - maybe
     - nullable

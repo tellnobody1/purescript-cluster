@@ -4,6 +4,7 @@ import Prelude
 
 import Cluster.Membership (Change)
 import Cluster.Merkle as Merkle
+import Cluster.Reconcile as Reconcile
 import Cluster.Sync as Sync
 import Cluster.Wire as Wire
 import Control.Parallel (parOneOf, parSequence_)
@@ -21,6 +22,7 @@ import Effect.Ref as Ref
 import Proto.Message (encode)
 import Proto.Uint8Array (Uint8Array)
 import Proto.Uint8Array as Bytes
+import Test.Cluster.Index (indexTree)
 import Test.Cluster.Loopback (check)
 
 -- Required branches, speculative branches, and total inline records.
@@ -54,9 +56,12 @@ describe bytes = do
 build :: Array Change -> Merkle.Tree
 build = foldl (flip Merkle.insert) Merkle.empty
 
-type Side = { tree :: Merkle.Tree, expected :: Array Change }
+type Side = { view :: Reconcile.Index, expected :: Array Change }
 
-data Scenario = Normal | DropAck | FailSave | StaleHints Uint8Array
+data Scenario = Normal | DropAck | FailSave | StaleHints Uint8Array | StaleBuckets Uint8Array
+
+packet :: Array Observation -> Int -> Aff Wire.SyncFrame
+packet frames i = maybe (throwError (error "Missing pipeline frame")) (pure <<< _.wire) (Array.index frames i)
 
 -- Two single-slot channels exercise backpressure and reveal mismatched
 -- send/receive decisions. The final proof itself can acknowledge a save.
@@ -67,7 +72,7 @@ exchangePeers client server scenario = do
   frames <- liftEffect (Ref.new [])
   let disconnected = "Dropped persistence acknowledgment"
       unavailable = "Storage unavailable"
-      peer nodeId remote inbox outbox { tree, expected } = do
+      peer nodeId remote inbox outbox { view, expected } = do
         applied <- liftEffect (Ref.new [])
         let verifySaves = do
               saved <- liftEffect (Ref.read applied)
@@ -79,13 +84,15 @@ exchangePeers client server scenario = do
                 _ -> pure unit
               liftEffect (Ref.modify_ (flip Array.snoc observation) frames)
               payload <- case scenario of
-                DropAck | frame == ack -> pure Nothing
+                DropAck | frame == ack || (wire.reconciled && Array.null wire.changes) -> pure Nothing
                 StaleHints hints | Bytes.length wire.hints > 0 ->
                   Just <$> encode Wire.syncFrameCodec (wire { hints = hints })
+                StaleBuckets buckets | Bytes.length wire.buckets > 0 ->
+                  Just <$> encode Wire.syncFrameCodec (wire { buckets = buckets })
                 _ -> pure (Just bytes)
               AVar.put payload outbox
             receive = AVar.take inbox >>= maybe (throwError (error disconnected)) pure
-            session = { local: { clusterId: "test", nodeId }, current: pure tree }
+            session = { local: { clusterId: "test", nodeId }, current: pure view }
             accept rows = case scenario of
               FailSave -> throw unavailable
               _ -> Ref.modify_ (_ <> Array.fromFoldable rows) applied
@@ -107,8 +114,9 @@ exchangePeers client server scenario = do
 
 exchange :: Merkle.Tree -> Array Change -> Boolean -> Aff (Array Frame)
 exchange before changes upload =
-  let sender = { tree: foldl (flip Merkle.insert) before changes, expected: [] }
-      recipient = { tree: before, expected: Array.sortWith _.id changes }
+  let original = indexTree before
+      sender = { view: foldl (flip Reconcile.insert) original changes, expected: [] }
+      recipient = { view: original, expected: Array.sortWith _.id changes }
       run = if upload then exchangePeers sender recipient else exchangePeers recipient sender
   in map _.frame <$> run Normal
 
@@ -126,9 +134,9 @@ inlineHeader tree firstLevel = Wire.emptyFrame
 rejectHeader :: Merkle.Tree -> Merkle.Tree -> Maybe String -> Wire.SyncBranches -> Aff Unit
 rejectHeader local remote target expansion = do
   let finished = target /= Nothing && Merkle.summary local == Merkle.summary remote
-  rejectFrame local target ((replyHeader remote) { expansion = expansion, finished = finished })
+  rejectFrame (indexTree local) target ((replyHeader remote) { expansion = expansion, finished = finished })
 
-rejectFrame :: Merkle.Tree -> Maybe String -> Wire.SyncFrame -> Aff Unit
+rejectFrame :: Reconcile.Index -> Maybe String -> Wire.SyncFrame -> Aff Unit
 rejectFrame local target frame = do
   bytes <- encode Wire.syncFrameCodec frame
   writes <- liftEffect (Ref.new 0)
@@ -150,7 +158,7 @@ acknowledgments change = do
         sent <- liftEffect (Ref.new [])
         reads <- liftEffect (Ref.new 0)
         attempted <- liftEffect (Ref.new false)
-        let session = { local: { clusterId: "test", nodeId: "a" }, current: pure local }
+        let session = { local: { clusterId: "test", nodeId: "a" }, current: pure (indexTree local) }
             send bytes = do
               { frame } <- describe bytes
               liftEffect (Ref.modify_ (flip Array.snoc frame) sent)
@@ -180,17 +188,99 @@ acknowledgments change = do
   for_ [ [], [ finished ], [ replyHeader one ] ] \replies ->
     reject (Just "b") two replies [ More (Header 0 0 2) 0 ] false
 
--- One changed leaf among 50,000 five-digit IDs. The opening covers 50
--- parents with ten hints each. The tenth child of member-09 differs.
-hintedRepair :: Merkle.Tree -> Change -> Change -> Aff Unit
+-- A single replacement among 50,000 records can be recovered from the
+-- opening. The reply must commit to the entire winning tree in either direction.
+xorRepair :: Reconcile.Index -> Change -> Aff Unit
+xorRepair members change = do
+  let current = Reconcile.insert change members
+      source = { view: current, expected: [] }
+      receiver = { view: members, expected: [ change ] }
+      opening = More (Header 0 5 0) 0
+      upload = [ opening, Final (Header 0 0 0) 0 ]
+      download = [ opening, Final (Header 0 0 0) 1, ack ]
+  sent <- exchangePeers source receiver Normal
+  received <- exchangePeers receiver source Normal
+  check (map _.frame sent == upload && map _.frame received == download)
+    "Expected two upload frames and three download frames with XOR reconciliation"
+  for_ [ sent, received ] \frames -> do
+    request <- packet frames 0
+    reply <- packet frames 1
+    check (Bytes.length request.buckets == 1280 && Bytes.length request.hints == 1050
+      && Wire.speculativeSize request == Just 5051 && not request.reconciled)
+      "The opening must charge both the XOR buckets and the Merkle hints"
+    check (reply.reconciled && reply.header == (replyHeader current.tree).header
+      && Bytes.length reply.buckets == 0 && reply.target == 0)
+      "The XOR reply did not confirm the winning root"
+
+  -- Failed persistence suppresses the response or standalone acknowledgment.
+  -- Losing either acknowledgment must fail the sender's exchange.
+  failedUpload <- exchangePeers source receiver FailSave
+  failedDownload <- exchangePeers receiver source FailSave
+  check (map _.frame failedUpload == [ opening ] && map _.frame failedDownload == Array.take 2 download)
+    "Acknowledged an XOR update before persistence"
+  void (exchangePeers source receiver DropAck)
+  void (exchangePeers receiver source DropAck)
+
+  confirmed <- packet sent 1
+  update <- packet received 1
+  let other = change { port = change.port + 1 }
+  rejectFrame current (Just "b") (confirmed { header = (replyHeader members.tree).header })
+  rejectFrame (Reconcile.insert change Reconcile.empty) (Just "b")
+    ((replyHeader (build [ change ])) { finished = true, reconciled = true })
+  rejectFrame current (Just "b")
+    (update { header = (replyHeader members.tree).header, changes = [ change { revision = 1.0 } ] })
+  for_ [ update { finished = false }, update { changes = [] }, update { changes = [ other ] }
+       , update { buckets = Reconcile.offer Wire.bucketSize members }
+       , update { changes = [ change, change ] }, update { expansion = { branches: [ branch current.tree ], speculative: [] } }
+       ] (rejectFrame members (Just "b"))
+
+  -- Supply valid buckets for the same ID and revision but a different
+  -- endpoint. Only the real update reproduces the advertised SHA-256 root.
+  request <- packet sent 0
+  let different = source { view = Reconcile.insert other members }
+  fallback <- exchangePeers different (receiver { expected = [ other ] }) (StaleBuckets request.buckets)
+  ordinary <- packet fallback 1
+  check (not ordinary.reconciled && ordinary.target == 10)
+    "A candidate with the wrong endpoint bypassed full-root verification"
+
+  -- A nonzero padding byte in the new record's bucket must invalidate
+  -- the candidate even when its decoded payload matches the root.
+  let pos = 3 * Wire.bucketWidth - 1
+      corrupt = Bytes.concatAll
+        [ Bytes.slice request.buckets 0 pos, Bytes.fromArray [ 1 ]
+        , Bytes.slice request.buckets (pos + 1) (Bytes.length request.buckets) ]
+  padded <- exchangePeers source receiver (StaleBuckets corrupt)
+  retried <- packet padded 1
+  check (not retried.reconciled) "Accepted a noncanonical XOR record"
+
+  -- A removal at the maximum unsigned revision also occupies a different bucket.
+  let removed = change { host = "", port = 0, removed = true, revision = 4294967295.0 }
+  deletion <- exchangePeers (source { view = Reconcile.insert removed members })
+    (receiver { expected = [ removed ] }) Normal
+  check (map _.frame deletion == upload) "XOR reconciliation lost a maximum-revision tombstone"
+
+  -- Test a missing terminal edge, a branch that collapses to a leaf,
+  -- and a branch that collapses back to the original root.
+  for_ [ "member-09", "member-09999x", "other" ] \id -> do
+    let added = change { id = id, revision = 1.0 }
+        present = { view: Reconcile.insert added members, expected: [] }
+        absent = { view: members, expected: [ added ] }
+    for_ [ true, false ] \push -> do
+      result <- if push then exchangePeers present absent Normal else exchangePeers absent present Normal
+      response <- packet result 1
+      check (response.reconciled && Array.length result == (if push then 2 else 3))
+        "Expected a full-root verified repair of a missing member"
+
+-- Revisions 1 and 9 share a bucket. The ordinary comparison still uses
+-- the opening's 500 hints to find the tenth child of member-09.
+hintedRepair :: Reconcile.Index -> Change -> Change -> Aff Unit
 hintedRepair members first last = do
-  let current = Merkle.insert last members
-      source = { tree: current, expected: [] }
-      receiver = { tree: members, expected: [ last ] }
+  let current = Reconcile.insert last members
+      source = { view: current, expected: [] }
+      receiver = { view: members, expected: [ last ] }
       headers = [ More (Header 0 5 0) 0, More (Header 2 11 100) 0 ]
       upload = headers <> [ Final (Comparison 3 0 0) 1 ]
       download = headers <> [ Final (Comparison 3 0 0) 0 ]
-      packet frames i = maybe (throwError (error "Missing pipeline frame")) (pure <<< _.wire) (Array.index frames i)
   sent <- exchangePeers source receiver Normal
   received <- exchangePeers receiver source Normal
   check (map _.frame sent == upload <> [ ack ] && map _.frame received == download)
@@ -198,7 +288,8 @@ hintedRepair members first last = do
   for_ [ sent, received ] \frames -> do
     opening <- packet frames 0
     response <- packet frames 1
-    check (Bytes.length opening.hints == 1050 && response.target == 10)
+    check (Bytes.length opening.buckets == 1280 && Bytes.length opening.hints == 1050
+      && not response.reconciled && response.target == 10)
       "Expected a compact frontier and a proof for member-099"
 
   -- The final download proof doubles as the persistence acknowledgment.
@@ -226,8 +317,8 @@ hintedRepair members first last = do
 
   -- With two changes, the stale hints predict only the first. Both
   -- changes must still be verified and saved in order.
-  let behind = { tree: members, expected: [ first, last ] }
-      ahead = { tree: Merkle.insert first current, expected: [] }
+  let behind = { view: members, expected: [ first, last ] }
+      ahead = { view: Reconcile.insert first current, expected: [] }
   stale <- exchangePeers behind ahead (StaleHints opening.hints)
   targeted <- packet stale 1
   check (targeted.target == 1) "Expected the stale hint to select only member-090"
@@ -238,7 +329,7 @@ hintedRepair members first last = do
   -- An ID ending at the hinted parent uses the first edge. It gets a
   -- hint, but the response still numbers only the ten internal children.
   let terminal = first { id = "member-09" }
-      extend side = side { tree = Merkle.insert terminal side.tree }
+      extend side = side { view = Reconcile.insert terminal side.view }
   mixed <- exchangePeers (extend receiver) (extend source) Normal
   mixedOpening <- packet mixed 0
   mixedResponse <- packet mixed 1
@@ -288,8 +379,8 @@ verify = do
   -- second response. That proof acknowledges the inline B2, but the
   -- responder still needs confirmation for its earlier 409 records.
   let batch = map (row <<< append "a" <<< show) (Array.range 100 508)
-      client = { tree: build [ row "b1", newer "b2" ], expected: batch }
-      server = { tree: build (batch <> [ row "b1", row "b2" ]), expected: [ newer "b2" ] }
+      client = { view: indexTree (build [ row "b1", newer "b2" ]), expected: batch }
+      server = { view: indexTree (build (batch <> [ row "b1", row "b2" ])), expected: [ newer "b2" ] }
   for_ [ Normal, DropAck ] \scenario -> do
     consecutive <- exchangePeers client server scenario
     check (map _.frame consecutive ==
@@ -297,8 +388,10 @@ verify = do
       "Expected the final proof and an acknowledgment for the preceding batch"
 
   let member i = row ("member-" <> String.takeRight 5 ("0000" <> show i))
-      members = build (map member (Array.range 0 49999))
-  hintedRepair members (newer "member-09000") (newer "member-09999")
+      members = foldl (flip Reconcile.insert) Reconcile.empty (map member (Array.range 0 49999))
+      changed = newer "member-09999"
+  xorRepair members changed
+  hintedRepair members (newer "member-09000") (changed { revision = 9.0 })
 
   -- The 23-byte inline Z and 8,169-byte speculative group fit together.
   -- Extending one summary by one byte must displace the complete group.

@@ -97,11 +97,6 @@ run config = bracket (Cluster.open config) (liftEffect <<< Cluster.close) \clust
    remains a gossip contact after removal so separated peers can reconcile.
    Remove obsolete seeds from configuration when decommissioning them.
 
-**Upgrade all peers together.** Every TCP frame now requires the Protobuf
-fields `hints` and `target`, even when empty or zero. Older frames are
-rejected. The UDP heartbeat, membership storage contract and public API
-are unchanged.
-
 ## What happens on a tick
 
 Each active tick probes one peer over UDP. A probe and its acknowledgment
@@ -156,10 +151,12 @@ limit. The sender pauses when the socket's write buffer fills.
 1. Each peer captures an immutable view. Its first frame includes a header
    with the cluster ID, sender, recipient, root and ordered child summaries.
    Empty trees and single records carry an empty first level. The initiator
-   can include speculative branches and compact hints for the next level.
-   If the roots match, the responder finishes in its first frame and
-   neither peer needs to save anything.
-2. Peers walk differing prefixes in ID order. Starting with the response
+   can include speculative branches, XOR buckets and compact Merkle hints.
+   Equal roots finish the exchange immediately without a save. For unequal
+   roots the responder first tries to recover a single change from the
+   buckets and verify it against the full root.
+2. If recovery is unavailable or fails verification, peers walk differing
+   prefixes in ID order on the same connection. Starting with the response
    header, each frame can carry the proofs for several comparisons. A peer
    that needs more information can include additional complete levels below
    its last required group. In the opening reply, the responder can use
@@ -192,17 +189,55 @@ limit. The sender pauses when the socket's write buffer fills.
 
 The **8 KiB speculative budget** is shared per frame. It covers the encoded
 `expansion.speculative` group, the encoded `leaves` fields in the first level
-and required proofs, and each nonempty `hints` or nonzero `target` field
-including its tag. Inline records inside speculative branches count once.
-Required summaries and explicit changes count only toward the 64 KiB frame
-limit.
+and required proofs, and each nonempty `buckets`, nonempty `hints` or
+nonzero `target` field including its tag and any length prefix. Inline
+records inside speculative branches count once. Required summaries and
+explicit changes count only toward the 64 KiB frame limit.
+
+### XOR reconciliation
+
+Each node maintains eight buckets indexed by `revision % 8`. A record
+contributes one length byte, the canonical Protobuf `Change` encoding and
+zero padding to 160 bytes. On replacement, the node XORs out the old record
+and XORs in the new one. Removals participate like any other record. Startup
+rebuilds the buckets during the existing storage scan. They require no
+additional storage or per-peer state.
+
+The opening frame includes all eight buckets when some branches remain
+unexpanded and 1,283 bytes fit after the speculative proofs. The responder
+XORs corresponding buckets. Identical records cancel. A missing member can
+leave one record, and a replacement in different buckets can leave two
+versions of the same ID.
+
+The responder checks the encoding, padding, bucket and local version. It
+reconstructs the initiator's tree by updating just the affected path in
+its immutable view. For a member missing on the initiator, it computes the
+root with that ID excluded, leaving stored records untouched. **The complete
+SHA-256 root and metadata must match** before either side can use a recovered
+record. Multiple differences, same-bucket replacements and invalid candidates
+fall back to Merkle comparisons.
+
+In the [50,000-member test](test/Pipeline.purs), a revision change from 1
+to 2 uses 5,051 speculative bytes in the opening frame, including the hints.
+The responder sends a final header with `reconciled = true` and the winning
+root. The direction of the update determines when persistence is confirmed.
+
+| Newer record | Exchange |
+| --- | --- |
+| Initiator | The responder saves the recovered record before sending the matching root in frame two. |
+| Responder | Frame two carries the record. The initiator reproduces the winning root, saves the record and acknowledges in frame three. |
+
+A failed save suppresses the acknowledgment. If the roots already match
+or recovery falls back, the bucket field adds 1,283 bytes to an opening
+that includes it. A successful UDP root match still skips TCP entirely.
 
 ### Compact Merkle hints
 
 The initiator adds complete levels in breadth-first order while they fit.
-If the next level has branches to choose between and all its hints fit,
-the initiator sends one child count byte per unexpanded internal parent
-followed by the first two bytes of each child's SHA-256 digest in order.
+If the next level has branches to choose between and the remaining budget
+after the buckets covers all hints, the initiator sends one child count
+byte per unexpanded internal parent followed by the first two bytes of
+each child's SHA-256 digest in order.
 The receiver already knows the parent prefixes from the verified levels.
 
 For a single aligned parent with one differing internal child, the responder
@@ -216,14 +251,14 @@ siblings in the required proofs. A stale hint or a shared two-byte prefix
 can cost another comparison. It cannot skip a difference, validate a record
 or acknowledge a save.
 
-In the [50,000-member test](test/Pipeline.purs), 500 hints across 50 parents
-occupy 1,050 bytes before Protobuf framing. The responder expands `member-099`
-and includes 100 candidate records in frame two. When its `member-09999` is
-newer, the initiator saves just that record and acknowledges it with the
+In the same test, revisions 1 and 9 share a bucket. The fallback uses 500
+hints across 50 parents occupying 1,050 bytes before Protobuf framing.
+The responder expands `member-099` and includes 100 candidate records in
+frame two. When its `member-09999` is newer, the initiator saves just
+that record and acknowledges it with the
 remaining proofs in frame three. When the initiator has the newer record,
 it sends the update in frame three and the responder confirms persistence
-in frame four. Hints add bytes to an equal-root TCP exchange. A successful
-UDP root match still skips TCP entirely.
+in frame four.
 
 A disconnect, malformed frame or failed save leaves earlier batches committed.
 The next exchange compares the current roots and skips records that already
@@ -251,8 +286,8 @@ nodes share a database, key records by `(clusterId, localNodeId, change.id)`.
   any write fails. The library publishes and gossips changes only after
   `save` succeeds. A failed inbound write aborts the exchange.
 
-Startup builds the membership map, contact map and Merkle tree in one pass,
-without buffering a separate array of records.
+Startup builds the membership map, contact map, Merkle tree and XOR buckets
+in one pass without buffering a separate array of records.
 
 Each `Cluster.Change` contains `id`, `host`, `port`, `revision` and `removed`.
 Persist a removal as a record with `removed = true`, an empty host and port

@@ -1,7 +1,7 @@
 module Cluster.Wire
   ( SyncFrame, SyncHeader, Branch, SyncBranches, Heartbeat, Kind(..)
   , emptyFrame, syncFrameCodec, branchCodec, branchGroupCodec, speculativeBudget, speculativeSize
-  , hintSize, targetSize, heartbeatCodec
+  , vectorSize, targetSize, heartbeatCodec, changeCodec, bucketCount, bucketWidth, bucketSize
   ) where
 
 import Prelude
@@ -29,6 +29,7 @@ type SyncFrame =
   { header :: Nullable SyncHeader, expansion :: SyncBranches
   , changes :: Array Change, finished :: Boolean
   , hints :: Uint8Array, target :: Int
+  , buckets :: Uint8Array, reconciled :: Boolean
   }
 
 emptyFrame :: SyncFrame
@@ -36,6 +37,7 @@ emptyFrame =
   { header: null, expansion: { branches: [], speculative: [] }
   , changes: [], finished: false
   , hints: Bytes.fromArray [], target: 0
+  , buckets: Bytes.fromArray [], reconciled: false
   }
 
 data Kind = Probe Boolean | Ack Uint8Array
@@ -92,9 +94,19 @@ speculativeBudget :: Int
 speculativeBudget = 8 * 1024
 
 -- Charge each full field, including its one-byte tag, when in use.
-hintSize :: Int -> Int
-hintSize 0 = 0
-hintSize len = 1 + Bytes.length (Encode.unsignedVarint32 len) + len
+vectorSize :: Int -> Int
+vectorSize 0 = 0
+vectorSize len = 1 + Bytes.length (Encode.unsignedVarint32 len) + len
+
+bucketCount :: Int
+bucketCount = 8
+
+bucketWidth :: Int
+bucketWidth = 160
+
+-- The hint and bucket vectors both use a one-byte Protobuf tag.
+bucketSize :: Int
+bucketSize = vectorSize (bucketCount * bucketWidth)
 
 targetSize :: Int -> Int
 targetSize 0 = 0
@@ -108,7 +120,8 @@ speculativeSize frame = do
       leaves = first <> Array.concatMap _.leaves frame.expansion.branches
   inline <- toMaybe (branchCodec.encode { children: [], leaves })
   extra <- toMaybe (branchGroupCodec.encode frame.expansion.speculative)
-  pure (Bytes.length inline + Bytes.length extra + hintSize (Bytes.length frame.hints) + targetSize frame.target)
+  pure (Bytes.length inline + Bytes.length extra + vectorSize (Bytes.length frame.hints)
+    + targetSize frame.target + vectorSize (Bytes.length frame.buckets))
 
 -- Check the original length-delimited payload before decoding any of its
 -- branches. Re-encoding would lose padding from noncanonical varints.
@@ -130,16 +143,19 @@ syncBranchesCodec = message $
 
 frameCodec :: Message SyncFrame
 frameCodec = message $
-  (\header expansion changes finished hints target -> { header, expansion, changes, finished, hints, target })
+  (\header expansion changes finished hints target buckets reconciled ->
+    { header, expansion, changes, finished, hints, target, buckets, reconciled })
     <$> field "header" _.header (optional 1 syncHeaderCodec)
     <*> field "expansion" _.expansion (exactlyOnce 2 syncBranchesCodec)
     <*> field "changes" _.changes (repeated 3 changeCodec)
     <*> field "finished" _.finished (exactlyOnce 4 boolean)
     <*> field "hints" _.hints (exactlyOnce 5 byteString)
     <*> field "target" _.target (exactlyOnce 6 int32)
+    <*> field "buckets" _.buckets (exactlyOnce 7 byteString)
+    <*> field "reconciled" _.reconciled (exactlyOnce 8 boolean)
 
 -- Small frames fit by construction. For larger ones the raw group check
--- suffices unless there may also be inline records or routing fields.
+-- suffices unless there may also be inline records, hints or buckets.
 -- In that case require canonical bytes so padding or shadowed fields
 -- cannot hide usage from the combined size check.
 syncFrameCodec :: Message SyncFrame
@@ -149,9 +165,10 @@ syncFrameCodec = frameCodec { decode = checked }
     frame <- toMaybe (frameCodec.decode bytes)
     let hinted = Bytes.length frame.hints > 0
         targeted = frame.target /= 0
-    if frame.target < 0 || (hinted && targeted) then Nothing
+        len = Bytes.length frame.buckets
+    if frame.target < 0 || (hinted && targeted) || (len /= 0 && len /= bucketCount * bucketWidth) then Nothing
     else if Bytes.length bytes <= speculativeBudget ||
-        (not hinted && not targeted && isNothing (toMaybe frame.header)
+        (not hinted && not targeted && len == 0 && isNothing (toMaybe frame.header)
           && all (Array.null <<< _.leaves) frame.expansion.branches)
       then Just frame
     else do

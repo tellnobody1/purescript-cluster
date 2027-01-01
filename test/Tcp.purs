@@ -23,6 +23,7 @@ import Effect.Uncurried (EffectFn2, mkEffectFn2)
 import Proto.Message (encode)
 import Proto.Uint8Array (Uint8Array)
 import Proto.Uint8Array as Bytes
+import Test.Cluster.Index (indexTree)
 
 foreign import data Socket :: Type
 foreign import connect ::
@@ -108,7 +109,7 @@ verify = do
   calls <- liftEffect (Ref.new [])
   failSave <- liftEffect (Ref.new false)
   applied <- AVar.empty
-  let session = { local: serverId, current: Ref.read local }
+  let session = { local: serverId, current: indexTree <$> Ref.read local }
       handle incoming = do
         Ref.modify_ (_ <> [ incoming ]) calls
         failed <- Ref.read failSave
@@ -192,6 +193,8 @@ verify = do
     let candidates leaves = initial (request { firstLevel = inline [] leaves })
         hint n = Bytes.fromArray ([ n ] <> Array.replicate (2 * n) 0)
     rejectHeader ((candidates [ a, b, c ]) { hints = hint 2 })
+    -- Reconciliation is a reply, even if the opening records are valid.
+    rejectHeader ((candidates [ a, b, c ]) { reconciled = true })
     for_ [ [ a, moved, c ], [ a, b { port = 0 }, c ], [ a, b, b, c ]
          , [ b, a, c ], [ a, c ] ] (rejectHeader <<< candidates)
     rejectHeader (initial (request { firstLevel = inline [ shared ] [ a, b, c ] }))
@@ -295,6 +298,8 @@ verify = do
          , final { header = notNull request }
          , final { hints = hint 2 }
          , final { target = 1 }
+         , final { buckets = Bytes.newUint8Array (Wire.bucketCount * Wire.bucketWidth) }
+         , final { reconciled = true }
          ] \bad -> do
       malformed <- frame bad
       rejectAfter narrowAnswer [ wide, malformed ] false []
@@ -372,7 +377,7 @@ verify = do
     let peer = { id: "server", host, port }
         exchange clientTree upload download = do
           received <- liftEffect (Ref.new [])
-          Tcp.request peer { local: clientId, current: pure clientTree } \incoming ->
+          Tcp.request peer { local: clientId, current: pure (indexTree clientTree) } \incoming ->
             Ref.modify_ (_ <> [ incoming ]) received
           expectBatches upload
           batches <- liftEffect (Ref.read received)

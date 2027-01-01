@@ -5,6 +5,7 @@ import Prelude
 import Cluster as Cluster
 import Cluster.Gossip as Gossip
 import Cluster.Merkle as Merkle
+import Cluster.Reconcile as Reconcile
 import Cluster.Tcp as Tcp
 import Cluster.Udp as Udp
 import Cluster.Wire as Wire
@@ -26,12 +27,12 @@ import Test.Cluster.Store (store)
 responder :: Aff Unit
 responder = withPeer (config "b" []) \b -> do
   let change = removed "old"
-      tree = Merkle.insert change Merkle.empty
-      session = { local: { clusterId: "test", nodeId: "a" }, current: pure tree }
+      index = Reconcile.insert change Reconcile.empty
+      session = { local: { clusterId: "test", nodeId: "a" }, current: pure index }
   queue <- liftEffect (Ref.new (Gossip.enqueue [ change ] Gossip.empty))
   bracket (Udp.listen host 0 session queue (const (pure unit))) (liftEffect <<< Udp.close) \udp -> do
     scheduled <- Udp.probe udp b.node true
-    check (map _.digest scheduled.reply == Just (Merkle.summary tree).digest)
+    check (map _.digest scheduled.reply == Just (Merkle.summary index.tree).digest)
       "Responder advertised its root before merging probe changes"
     ordinary <- Udp.probe udp b.node false
     check (map _.digest ordinary.reply == Just (Bytes.fromArray []))
@@ -43,19 +44,19 @@ schedule :: Aff Unit
 schedule = do
   let first = removed "first"
       missing = removed "missing"
-      initial = Merkle.insert first Merkle.empty
-      complete = Merkle.insert missing initial
-      digest tree = (Merkle.summary tree).digest
+      initial = Reconcile.insert first Reconcile.empty
+      complete = Reconcile.insert missing initial
+      digest view = (Merkle.summary view.tree).digest
       plain = Bytes.fromArray []
   probes <- liftEffect (Ref.new [])
   handshakes <- liftEffect (Ref.new [])
-  tree <- liftEffect (Ref.new initial)
+  index <- liftEffect (Ref.new initial)
   let serve nodeId use = do
-        let current = Ref.modify_ (flip Array.snoc nodeId) handshakes *> Ref.read tree
+        let current = Ref.modify_ (flip Array.snoc nodeId) handshakes *> Ref.read index
             session = { local: { clusterId: "test", nodeId }, current }
             receive socket bytes port addr = for_ (toMaybe (Wire.heartbeatCodec.decode bytes)) \msg -> do
               seen <- Ref.modify (flip Array.snoc { nodeId, kind: msg.kind }) probes
-              root <- digest <$> Ref.read tree
+              root <- digest <$> Ref.read index
               let tick = Array.length seen
                   reply nonce hash changes = do
                     raw <- encode Wire.heartbeatCodec
@@ -84,7 +85,7 @@ schedule = do
       writes <- liftEffect saved.writes
       check (Array.null calls && writes == [ [ first ] ]) "Compared roots before applying the UDP reply"
       for_ (Array.range 2 30) (const tick)
-      liftEffect (Ref.write complete tree)
+      liftEffect (Ref.write complete index)
       for_ (Array.range 31 61) (const tick)
       seen <- liftEffect (Ref.read probes)
       let scheduled = Array.filter (\p -> p.kind == Wire.Probe true) seen

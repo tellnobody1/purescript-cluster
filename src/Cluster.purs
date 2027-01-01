@@ -9,6 +9,7 @@ import Cluster.Gossip as Gossip
 import Cluster.Membership (Membership)
 import Cluster.Membership as Membership
 import Cluster.Merkle as Merkle
+import Cluster.Reconcile as Reconcile
 import Cluster.Sync as Sync
 import Cluster.Tcp as Tcp
 import Cluster.Udp as Udp
@@ -58,8 +59,7 @@ type Config =
   }
 
 type View =
-  { table :: Membership
-  , tree :: Merkle.Tree
+  { index :: Reconcile.Index
   , contacts :: Map String Node
   , health :: Map String Reachability
   }
@@ -86,15 +86,15 @@ newtype Cluster = Cluster
 
 loadView :: Config -> Map String Node -> Effect View
 loadView config seeds = do
-  pending <- Ref.new { table: Map.empty, tree: Merkle.empty, contacts: Map.delete config.nodeId seeds }
+  pending <- Ref.new { index: Reconcile.empty, contacts: Map.delete config.nodeId seeds }
   config.storage.load \raw -> do
     view <- Ref.read pending
-    { entry, table } <- maybe (throw "Invalid or duplicate membership record") pure
-      (Membership.insertUnique view.table raw)
+    { entry, index } <- maybe (throw "Invalid or duplicate membership record") pure
+      (Reconcile.restore raw view.index)
     let contacts = Membership.updateContact config.nodeId seeds view.contacts entry
-    Ref.write { table, tree: Merkle.insert entry view.tree, contacts } pending
-  { table, tree, contacts } <- Ref.read pending
-  pure { table, tree, contacts, health: Map.empty }
+    Ref.write { index, contacts } pending
+  { index, contacts } <- Ref.read pending
+  pure { index, contacts, health: Map.empty }
 
 -- Opening a node never enrolls it. Bind TCP first so port zero can select
 -- the same ephemeral port for both sockets. Clean up on partial startup.
@@ -118,7 +118,7 @@ open config = generalBracket start
       view <- loadView config seeds >>= Ref.new
       let session =
             { local: { clusterId: config.clusterId, nodeId: config.nodeId }
-            , current: _.tree <$> Ref.read view
+            , current: _.index <$> Ref.read view
             }
       queue <- Ref.new Gossip.empty
       closed <- Signal.empty
@@ -148,25 +148,25 @@ ensureOpen core = do
 
 -- Only a successful batch may affect membership, contacts or gossip.
 commit :: Core -> View -> Membership.Update -> Effect Unit
-commit core old { table, changes } = unless (Array.null changes) do
-  let tree = foldl (flip Merkle.insert) old.tree changes
+commit core old update@{ changes } = unless (Array.null changes) do
+  let index = Reconcile.update update old.index
   core.config.storage.save changes
   let contacts = foldl (Membership.updateContact core.config.nodeId core.seeds) old.contacts changes
       health = foldl (\acc entry -> Map.delete entry.id acc) old.health changes
   Ref.modify_ (Gossip.enqueue changes) core.queue
-  Ref.write { table, tree, contacts, health } core.view
+  Ref.write { index, contacts, health } core.view
 
 merge :: Core -> Membership -> Effect Unit
 merge core incoming = unless (Map.isEmpty incoming) do
   ensureOpen core
   view <- Ref.read core.view
-  commit core view (Membership.merge view.table incoming)
+  commit core view (Membership.merge view.index.table incoming)
 
 change :: Cluster -> String -> Maybe Membership.Endpoint -> Effect Unit
 change (Cluster c) id endpoint = do
   ensureOpen c.core
   view <- Ref.read c.core.view
-  either throw (commit c.core view) (Membership.change id endpoint view.table)
+  either throw (commit c.core view) (Membership.change id endpoint view.index.table)
 
 join :: Cluster -> Node -> Effect Unit
 join cluster node = change cluster node.id (Just { host: node.host, port: node.port })
@@ -183,7 +183,7 @@ members (Cluster c) = do
       member entry
         | entry.removed = Nothing
         | otherwise = Just { id: entry.id, host: entry.host, port: entry.port, reachability: status entry.id }
-  pure (Array.mapMaybe member (Array.fromFoldable view.table))
+  pure (Array.mapMaybe member (Array.fromFoldable view.index.table))
 
 -- Follow a rejoin learned from this round's UDP reply or TCP batches.
 -- An external replacement invalidates the round even at the same address.
@@ -199,7 +199,7 @@ unchanged table peer = (_ == Map.lookup peer.node.id table) <$> Ref.read peer.ex
 
 accept :: Core -> Tracked -> View -> Membership -> Effect Unit
 accept core target view incoming = unless (Map.isEmpty incoming) do
-  let update = Membership.merge view.table incoming
+  let update = Membership.merge view.index.table incoming
   commit core view update
   Ref.write (Map.lookup target.node.id update.table) target.expected
 
@@ -212,12 +212,12 @@ sync core target = do
       applyBatch incoming = do
         ensureOpen core
         view <- Ref.read core.view
-        valid <- unchanged view.table target
+        valid <- unchanged view.index.table target
         unless valid (throw "Cluster sync peer replaced")
         catchException failed (accept core target view incoming)
       exchange node = do
         view <- liftEffect (Ref.read core.view)
-        valid <- liftEffect (unchanged view.table target)
+        valid <- liftEffect (unchanged view.index.table target)
         if not valid || Map.lookup target.node.id view.contacts /= Just target.node then pure false
         else do
           result <- attempt (Tcp.request node core.session applyBatch)
@@ -231,7 +231,7 @@ sync core target = do
 recordHealth :: Core -> Node -> Reachability -> Effect Unit
 recordHealth core peer outcome = Ref.modify_ update core.view
   where
-  update view = case Map.lookup peer.id view.table of
+  update view = case Map.lookup peer.id view.index.table of
     Just entry | entry.host == peer.host && entry.port == peer.port ->
       view { health = Map.insert peer.id outcome view.health }
     _ -> view
@@ -255,25 +255,25 @@ roundTrip (Cluster c) = do
       scheduled = rotation.untilSync == 0
       selected = if scheduled then Membership.nextPeer rotation.sync before.contacts else ordinary
   for_ selected \peer -> do
-    target <- liftEffect (track before.table peer)
+    target <- liftEffect (track before.index.table peer)
     probe <- Udp.probe c.udp peer scheduled
     matched <- liftEffect do
       ensureOpen c.core
       view <- Ref.read c.core.view
-      valid <- unchanged view.table target
+      valid <- unchanged view.index.table target
       case probe.reply of
         Just reply | valid && probe.sent -> do
           accept c.core target view reply.changes
           if scheduled then do
             latest <- c.core.session.current
-            pure ((Merkle.summary latest).digest == reply.digest)
+            pure ((Merkle.summary latest.tree).digest == reply.digest)
           else pure false
         _ -> pure false
     complete <- if scheduled && not matched then sync c.core target else pure matched
     liftEffect do
       ensureOpen c.core
       current <- Ref.read c.core.view
-      valid <- unchanged current.table target
+      valid <- unchanged current.index.table target
       when (valid && probe.sent) $
         recordHealth c.core peer (if isJust probe.reply then Reachable else Unreachable)
       advance rotation ordinary peer (complete && valid) >>= flip Ref.write c.rotation

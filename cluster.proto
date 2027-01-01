@@ -45,7 +45,7 @@ message SyncBranches {
   // Exactly once. Complete levels in breadth-first order below the last
   // required comparison (optionally narrowed by target) or below first_level
   // in the initiating header. The group's encoded contents, all leaves fields
-  // outside it and nonempty routing fields share 8192 bytes per frame.
+  // outside it and nonempty routing and XOR fields share 8192 bytes per frame.
   BranchGroup speculative = 2;
 }
 
@@ -66,6 +66,13 @@ message SyncFrame {
   // Exactly once. The opening reply may target one internal child of the
   // last required group (one-based, in order). Zero means the whole level.
   int32 target = 6;
+  // Exactly once. Empty or, in the initiating header, eight 160-byte XOR
+  // buckets in revision modulo 8 order. Each input is one length byte,
+  // the canonical Change encoding and zero padding to 160 bytes.
+  bytes buckets = 7;
+  // Exactly once. True only in a final XOR reply with the winning root.
+  // Empty changes confirm persistence. A single change requires an ACK.
+  bool reconciled = 8;
 }
 
 // A UDP probe or its reply. Both can carry pending changes.

@@ -26,7 +26,7 @@ short child = Bytes.slice (Merkle.summary child).digest 0 width
 -- Never truncate a level. Check its size before visiting the children.
 encode :: Int -> Array Tree -> Uint8Array
 encode room parents =
-  if Wire.hintSize required <= room && any useful parents then Bytes.concatAll (Array.concatMap entries parents)
+  if Wire.vectorSize required <= room && any useful parents then Bytes.concatAll (Array.concatMap entries parents)
   else Wire.emptyFrame.hints
   where
   required = foldl (\n tree -> n + 1 + width * Array.length (Merkle.children tree)) 0 parents

@@ -68,7 +68,7 @@ receive ctx merge socket bytes port host = when (Bytes.length bytes <= Gossip.ma
       Probe requestRoot -> do
         merge incoming
         -- The reply must reflect changes carried by this very probe.
-        digest <- if requestRoot then (_.digest <<< Merkle.summary) <$> ctx.session.current
+        digest <- if requestRoot then (_.digest <<< Merkle.summary <<< _.tree) <$> ctx.session.current
           else pure (Bytes.fromArray [])
         void (transmit ctx socket { id: msg.sender, host, port } msg.nonce (Ack digest))
   where

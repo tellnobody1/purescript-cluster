@@ -7,6 +7,7 @@ import Cluster as Cluster
 import Cluster.Frame as Frame
 import Cluster.Membership as Membership
 import Cluster.Merkle as Merkle
+import Cluster.Reconcile as Reconcile
 import Cluster.Sync as Sync
 import Cluster.Wire as Wire
 import Control.Promise (Promise, fromAff)
@@ -89,23 +90,30 @@ wire response branches heartbeat rootAck = do
     && toMaybe (Wire.syncFrameCodec.decode fullBytes) == Just (request full))
     "Maximum first level did not fit in a single TCP frame"
 
-  -- Empty speculative and routing fields still have explicit presence.
+  -- All control fields have explicit presence, including empty vectors.
   let expansion = Bytes.fromArray [ 18, 2, 18, 0 ]
       noHints = Bytes.fromArray [ 42, 0 ]
       noTarget = Bytes.fromArray [ 48, 0 ]
-      pending = Bytes.concatAll [ Bytes.fromArray [ 32, 0 ], noHints, noTarget ]
+      noBuckets = Bytes.fromArray [ 58, 0 ]
+      ordinary = Bytes.fromArray [ 64, 0 ]
+      suffix = Bytes.concatAll [ noBuckets, ordinary ]
+      pending = Bytes.concatAll [ Bytes.fromArray [ 32, 0 ], noHints, noTarget, suffix ]
       done = Bytes.fromArray [ 32, 1 ]
-      finished = Bytes.concatAll [ done, noHints, noTarget ]
+      previous = Bytes.concatAll [ done, noHints, noTarget ]
+      finished = Bytes.concatAll [ previous, suffix ]
       ack = Wire.emptyFrame { finished = true }
       malformed parts = check (toMaybe (Wire.syncFrameCodec.decode (Bytes.concatAll parts)) == Nothing)
         "Accepted a malformed sync frame"
   fixture Wire.syncFrameCodec ack (Bytes.concatAll [ expansion, finished ])
-  for_ [ [ expansion, noHints, noTarget ], [ finished ], [ expansion, expansion, finished ]
-       , [ expansion, done, finished ], [ expansion, Bytes.fromArray [ 32, 2 ], noHints, noTarget ]
-       , [ expansion, done ], [ expansion, done, noHints ], [ expansion, done, noTarget ]
+  for_ [ [ expansion, noHints, noTarget, suffix ], [ finished ], [ expansion, expansion, finished ]
+       , [ expansion, done, finished ], [ expansion, Bytes.fromArray [ 32, 2 ], noHints, noTarget, suffix ]
+       , [ expansion, done, suffix ], [ expansion, done, noHints, suffix ], [ expansion, done, noTarget, suffix ]
        , [ expansion, finished, noHints ], [ expansion, finished, noTarget ]
-       , [ expansion, done, noHints, Bytes.fromArray [ 48 ], Encode.signedVarint32 (-1) ]
-       , [ expansion, done, Bytes.fromArray [ 42, 1, 0, 48, 1 ] ]
+       , [ expansion, done, noHints, Bytes.fromArray [ 48 ], Encode.signedVarint32 (-1), suffix ]
+       , [ expansion, done, Bytes.fromArray [ 42, 1, 0, 48, 1 ], suffix ]
+       , [ expansion, previous ], [ expansion, previous, noBuckets ], [ expansion, previous, ordinary ]
+       , [ expansion, finished, noBuckets ], [ expansion, finished, ordinary ]
+       , [ expansion, previous, noBuckets, Bytes.fromArray [ 64, 2 ] ]
        , [ Bytes.fromArray [ 18, 0 ], finished ], [ Bytes.fromArray [ 18, 4, 18, 0, 18, 0 ], finished ]
        ] malformed
   -- Two 4 KiB sets of inline records fill the shared budget. Extending
@@ -125,10 +133,15 @@ wire response branches heartbeat rootAck = do
   let vector n = Bytes.fromArray (Array.replicate n 123)
       hinted = Wire.emptyFrame { hints = vector 8189 }
       mixedBudget = exact { expansion = { branches: [ inline ], speculative: [] }, hints = vector 4093 }
-  check (Wire.hintSize 127 == 129 && Wire.hintSize 128 == 131
+      buckets = vector 1280
+      withBuckets = mixedBudget { buckets = buckets, hints = vector 2810 }
+  check (Wire.vectorSize 127 == 129 && Wire.vectorSize 128 == 131
       && Wire.targetSize 127 == 2 && Wire.targetSize 128 == 3)
     "Incorrect routing varint size"
-  for_ [ hinted, mixedBudget ] \frame -> do
+  check (Wire.bucketCount == 8 && Wire.bucketWidth == 160 && Wire.bucketSize == 1283)
+    "Incorrect XOR bucket layout"
+  for_ [ 1, 1279, 1281 ] \n -> malformed [ expansion, previous, nested 58 (vector n), ordinary ]
+  for_ [ hinted, mixedBudget, withBuckets ] \frame -> do
     bytes <- encode Wire.syncFrameCodec frame
     check (Wire.speculativeSize frame == Just Wire.speculativeBudget
       && toMaybe (Wire.syncFrameCodec.decode bytes) == Just frame) "Rejected hints exactly at the shared limit"
@@ -136,6 +149,17 @@ wire response branches heartbeat rootAck = do
     malformed [ more ]
   targeted <- encode Wire.syncFrameCodec (exact { target = 1 })
   malformed [ targeted ]
+  -- Exercise the raw speculative group check with only buckets beside it.
+  -- 107 full rows, one short row and a three-byte branch wrapper cost 6909.
+  let grouped n =
+        let tail = b { id = String.fromCharArray (Array.replicate n 'z'), revision = 1.0 }
+            group = inline { leaves = inline.leaves <> Array.take 43 inline.leaves <> [ tail ] }
+        in Wire.emptyFrame { buckets = buckets, expansion = { branches: [], speculative: [ group ] } }
+  atLimit <- encode Wire.syncFrameCodec (grouped 46)
+  check (Wire.speculativeSize (grouped 46) == Just Wire.speculativeBudget
+    && toMaybe (Wire.syncFrameCodec.decode atLimit) == Just (grouped 46)) "Rejected buckets at the shared limit"
+  overLimit <- encode Wire.syncFrameCodec (grouped 47)
+  malformed [ overLimit ]
   -- These short headers have a single-byte length. Omit their last
   -- field and adjust that length to check first_level presence.
   for_ [ Merkle.empty, leaf ] \tree -> do
@@ -207,6 +231,32 @@ merkle = do
        , one { host = "", port = 0, removed = true }, active "abZ" ] \row ->
     check (different row) "Merkle root missed a change"
   check (Merkle.summary tree == root) "Changed a frozen Merkle view"
+
+-- The incremental buckets must match a fresh stream of the final table
+-- after same-slot replacements, removals and a rejoin in another slot.
+reconciliation :: Effect Unit
+reconciliation = do
+  let a = { id: "a", host: "127.0.0.1", port: 7946, revision: 1.0, removed: false }
+      b = a { id = "b", revision = 2147483648.0 }
+      c = a { id = String.fromCharArray (Array.replicate 96 'c')
+            , host = "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", port = 65535, revision = 4294967295.0 }
+      moved = a { port = 8000, revision = 9.0 }
+      removed = b { host = "", port = 0, revision = 2147483649.0, removed = true }
+      rejoined = b { revision = 2147483650.0 }
+      before = foldl (flip Reconcile.insert) Reconcile.empty [ a, b ]
+      replace index rows =
+        let incoming = foldl (\table row -> Map.insert row.id row table) Map.empty rows
+        in Reconcile.update (Membership.merge index.table incoming) index
+      after = replace (replace before [ c, moved, removed ]) [ rejoined, a ]
+      loaded = Array.foldRecM (\index row -> _.index <$> Reconcile.restore row index)
+        Reconcile.empty [ rejoined, moved, c ]
+      buckets = Reconcile.offer Wire.bucketSize
+  check (Bytes.length (buckets after) == 1280 && map buckets loaded == Just (buckets after))
+    "Incremental XOR buckets differ from restored membership"
+  check (Bytes.length (Reconcile.offer (Wire.bucketSize - 1) after) == 0)
+    "Sent a partial set of XOR buckets"
+  check (buckets before == buckets (foldl (flip Reconcile.insert) Reconcile.empty [ b, a ]))
+    "Updating an index changed an earlier view"
 
 convergence :: Effect Unit
 convergence = do
@@ -301,6 +351,7 @@ verify response branches heartbeat rootAck = fromAff do
     wire response branches heartbeat rootAck
     framing
     merkle
+    reconciliation
     convergence
     Gossip.verify
   persistence

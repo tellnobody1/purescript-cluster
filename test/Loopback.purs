@@ -8,6 +8,7 @@ import Cluster (Cluster, Node, Reachability(..))
 import Cluster as Cluster
 import Cluster.Membership (Membership)
 import Cluster.Merkle as Merkle
+import Cluster.Reconcile as Reconcile
 import Cluster.Sync as Sync
 import Cluster.Tcp as Tcp
 import Cluster.Wire as Wire
@@ -63,9 +64,9 @@ type Replica = { session :: Sync.Session, applyBatch :: Membership -> Effect Uni
 
 replica :: String -> Array Cluster.Change -> Effect Replica
 replica nodeId rows = do
-  tree <- Ref.new (foldl (flip Merkle.insert) Merkle.empty rows)
-  let session = { local: { clusterId: "test", nodeId }, current: Ref.read tree }
-      applyBatch incoming = Ref.modify_ (\t -> foldl (flip Merkle.insert) t incoming) tree
+  index <- Ref.new (foldl (flip Reconcile.insert) Reconcile.empty rows)
+  let session = { local: { clusterId: "test", nodeId }, current: Ref.read index }
+      applyBatch incoming = Ref.modify_ (\view -> foldl (flip Reconcile.insert) view incoming) index
   pure { session, applyBatch }
 
 check :: Boolean -> String -> Aff Unit

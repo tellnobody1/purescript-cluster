@@ -1,5 +1,5 @@
 module Cluster.Merkle
-  ( Tree, Summary, empty, insert, summary, children, entry, leaf, edge, valid, verify
+  ( Tree, Summary, empty, insert, excluding, summary, children, entry, leaf, edge, valid, verify
   , Builder, start, appendEntry, finish
   ) where
 
@@ -108,6 +108,25 @@ insert change = go
     let prefix = (summary old).prefix
         nodes = if change.id < prefix then [ fresh, old ] else [ old, fresh ]
     in branch (commonPrefix prefix change.id) nodes
+
+-- Verify a peer missing one ID by rehashing only its path. Collapse
+-- single-child branches as in construction. Never delete a stored row.
+excluding :: String -> Tree -> Maybe Summary
+excluding id = map summary <<< go
+  where
+  go tree = case entry tree of
+    Just row | row.id == id -> Just empty
+    _ -> do
+      let parts = children tree
+          key = edge (summary tree).prefix
+      pos <- Array.findIndex (\child -> key (summary child).prefix == key id) parts
+      child <- Array.index parts pos
+      reduced <- go child
+      updated <- if (summary reduced).count == 0 then Array.deleteAt pos parts
+                 else Array.updateAt pos reduced parts
+      pure case updated of
+        [ only ] -> only
+        _ -> branch (summary tree).prefix updated
 
 valid :: Summary -> Boolean
 valid info
