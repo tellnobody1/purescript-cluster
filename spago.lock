@@ -6,9 +6,9 @@
         "core": {
           "dependencies": [
             "aff",
+            "aff-promise",
             "arrays",
             "avar",
-            "connectrpc",
             "control",
             "effect",
             "either",
@@ -17,6 +17,7 @@
             "maybe",
             "nullable",
             "ordered-collections",
+            "parallel",
             "prelude",
             "protobuf",
             "refs",
@@ -26,7 +27,6 @@
         },
         "test": {
           "dependencies": [
-            "aff-promise",
             "console"
           ]
         }
@@ -721,10 +721,6 @@
       }
     },
     "extra_packages": {
-      "connectrpc": {
-        "git": "https://github.com/zero-deps/purescript-connectrpc.git",
-        "ref": "cb5c8604f706a9f9964ac68e27ae7534ab3b21c8"
-      },
       "protobuf": {
         "git": "https://github.com/zero-deps/purescript-protobuf.git",
         "ref": "82786282d9cc46f747f527b1d8090c98459d4e64"
@@ -766,47 +762,6 @@
         "foreign",
         "prelude",
         "transformers"
-      ]
-    },
-    "argonaut-codecs": {
-      "type": "registry",
-      "version": "9.1.0",
-      "integrity": "sha256-K910SBrmYallESsm8pxJYThs7lig6hxX3M4PW33Cgew=",
-      "dependencies": [
-        "argonaut-core",
-        "arrays",
-        "bifunctors",
-        "either",
-        "foldable-traversable",
-        "foreign-object",
-        "identity",
-        "integers",
-        "lists",
-        "maybe",
-        "nonempty",
-        "ordered-collections",
-        "prelude",
-        "record",
-        "strings",
-        "tuples"
-      ]
-    },
-    "argonaut-core": {
-      "type": "registry",
-      "version": "7.0.0",
-      "integrity": "sha256-gYZihtBIKthVuXXoiPphMookSf8M5aHyFYkcIWqlxTM=",
-      "dependencies": [
-        "arrays",
-        "control",
-        "either",
-        "foreign-object",
-        "functions",
-        "gen",
-        "maybe",
-        "nonempty",
-        "prelude",
-        "strings",
-        "tailrec"
       ]
     },
     "arraybuffer-types": {
@@ -876,34 +831,6 @@
         "newtype",
         "prelude",
         "tuples"
-      ]
-    },
-    "connectrpc": {
-      "type": "git",
-      "url": "https://github.com/zero-deps/purescript-connectrpc.git",
-      "rev": "cb5c8604f706a9f9964ac68e27ae7534ab3b21c8",
-      "dependencies": [
-        "aff",
-        "aff-promise",
-        "argonaut-codecs",
-        "argonaut-core",
-        "arraybuffer-types",
-        "arrays",
-        "control",
-        "effect",
-        "either",
-        "encoding",
-        "foldable-traversable",
-        "foreign-object",
-        "js-abort-controller",
-        "maybe",
-        "nullable",
-        "numbers",
-        "prelude",
-        "protobuf",
-        "record",
-        "strings",
-        "tailrec"
       ]
     },
     "console": {
@@ -1222,18 +1149,6 @@
         "prelude"
       ]
     },
-    "js-abort-controller": {
-      "type": "registry",
-      "version": "1.0.0",
-      "integrity": "sha256-5gW8AbNWnJNStmKQ65Q1Vw4LaUF9vp/HGcSrD58GJNs=",
-      "dependencies": [
-        "effect",
-        "foreign",
-        "maybe",
-        "nullable",
-        "prelude"
-      ]
-    },
     "js-date": {
       "type": "registry",
       "version": "8.0.0",
@@ -1468,16 +1383,6 @@
         "tailrec",
         "transformers",
         "tuples",
-        "unsafe-coerce"
-      ]
-    },
-    "record": {
-      "type": "registry",
-      "version": "4.0.1",
-      "integrity": "sha256-HcobvK5HoDEmh5pT9A2LgUujPiEbKlVOFZ+3qWnKbRI=",
-      "dependencies": [
-        "functions",
-        "prelude",
         "unsafe-coerce"
       ]
     },

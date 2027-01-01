@@ -3,23 +3,31 @@ package cluster.v1;
 
 message Change {
   string id = 1;
-  string url = 2;
-  uint32 revision = 3;
-  bool removed = 4;
+  string host = 2;
+  int32 port = 3;
+  uint32 revision = 4;
+  bool removed = 5;
 }
 
-// Membership is replicated. Reachability stays local to each node.
+// Durable snapshot, also used as a full TCP response.
 message State {
   string cluster_id = 1;
   string node_id = 2;
   repeated Change changes = 3;
 }
 
+// One length-prefixed request and one length-prefixed State per TCP connection.
 message Exchange {
   string recipient = 1;
   State state = 2;
 }
 
-service Membership {
-  rpc Gossip(Exchange) returns (State);
+// A UDP heartbeat or its reply. Each carries only pending changes.
+message Heartbeat {
+  string cluster_id = 1;
+  string sender = 2;
+  string recipient = 3;
+  string nonce = 4;
+  bool ack = 5;
+  repeated Change changes = 6;
 }

@@ -1,3 +1,6 @@
 "use strict"
 
-export const canParse = url => URL.canParse(url)
+import { isIP } from "node:net"
+
+export const family = isIP
+export const hostname = url => new URL(url).hostname

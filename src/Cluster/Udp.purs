@@ -1,0 +1,97 @@
+module Cluster.Udp (Listener, listen, close, probe) where
+
+import Prelude
+
+import Cluster.Gossip as Gossip
+import Cluster.Membership (Membership, Node, fromChanges, sameHost, validId)
+import Cluster.Wire (Heartbeat, heartbeatCodec)
+import Control.Parallel (parOneOf)
+import Control.Promise (Promise, toAffE)
+import Data.Foldable (for_)
+import Data.Maybe (Maybe(..))
+import Data.Nullable (toMaybe)
+import Data.String.CodeUnits as String
+import Effect (Effect)
+import Effect.AVar as Signal
+import Effect.Aff (Aff, Milliseconds(..), bracket, delay)
+import Effect.Aff.AVar as AVar
+import Effect.Class (liftEffect)
+import Effect.Exception (catchException)
+import Effect.Ref (Ref)
+import Effect.Ref as Ref
+import Effect.Uncurried (EffectFn4, mkEffectFn4)
+import Proto.Uint8Array (Uint8Array)
+import Proto.Uint8Array as Bytes
+
+foreign import data Socket :: Type
+foreign import bindUdp ::
+  { hostname :: String, port :: Int
+  , socket :: { "data" :: EffectFn4 Socket Uint8Array Int String Unit, error :: Effect Unit }
+  } -> Effect (Promise Socket)
+foreign import closeSocket :: Socket -> Effect Unit
+foreign import send :: Socket -> Uint8Array -> Int -> String -> Effect Boolean
+foreign import uuid :: Effect String
+
+type Probe = { peer :: Node, nonce :: String, reply :: Signal.AVar Membership }
+type Context =
+  { clusterId :: String, nodeId :: String
+  , pending :: Ref (Maybe Probe), queue :: Ref Gossip.Queue
+  }
+newtype Listener = Listener { socket :: Socket, context :: Context }
+
+transmit :: Context -> Socket -> Node -> String -> Boolean -> Effect Unit
+transmit ctx socket peer nonce ack = do
+  let header =
+        { clusterId: ctx.clusterId, sender: ctx.nodeId, recipient: peer.id
+        , nonce, ack, changes: []
+        }
+  queue <- Ref.read ctx.queue
+  for_ (Gossip.packet header queue) \packet -> do
+    sent <- send socket packet.bytes peer.port peer.host
+    when sent (Ref.write packet.remaining ctx.queue)
+
+-- Only a reply to the active probe can contribute state or change health.
+receive :: Context -> (Membership -> Effect Unit) -> Socket -> Uint8Array -> Int -> String -> Effect Unit
+receive ctx merge socket bytes port host = when (Bytes.length bytes <= Gossip.maxDatagram) do
+  for_ (toMaybe (heartbeatCodec.decode bytes)) \msg -> when (valid msg) do
+    for_ (fromChanges msg.changes) \incoming ->
+      if msg.ack then do
+        pending <- Ref.read ctx.pending
+        for_ pending \p ->
+          when (msg.nonce == p.nonce && msg.sender == p.peer.id
+            && port == p.peer.port && sameHost host p.peer.host) $
+            void (Signal.tryPut incoming p.reply)
+      else do
+        merge incoming
+        transmit ctx socket { id: msg.sender, host, port } msg.nonce true
+  where
+  valid :: Heartbeat -> Boolean
+  valid msg = msg.clusterId == ctx.clusterId && msg.recipient == ctx.nodeId &&
+    msg.sender /= ctx.nodeId && validId msg.sender && String.length msg.nonce == 36 && validId msg.nonce
+
+listen :: String -> Int -> String -> String -> Ref Gossip.Queue -> (Membership -> Effect Unit) -> Aff Listener
+listen hostname port clusterId nodeId queue merge = do
+  pending <- liftEffect (Ref.new Nothing)
+  let context = { clusterId, nodeId, queue, pending }
+      onData = mkEffectFn4 \socket bytes source addr ->
+        catchException (const (pure unit)) (receive context merge socket bytes source addr)
+  socket <- toAffE $ bindUdp { hostname, port, socket: { "data": onData, error: pure unit } }
+  pure (Listener { socket, context })
+
+close :: Listener -> Effect Unit
+close (Listener l) = closeSocket l.socket
+
+-- Retry once before marking a peer unreachable. A single dropped packet
+-- can lose either the probe or its ACK. Reuse the nonce for this probe only.
+probe :: Listener -> Node -> Aff (Maybe Membership)
+probe (Listener { socket, context }) peer = do
+  nonce <- liftEffect uuid
+  reply <- AVar.empty
+  let acquire = liftEffect (Ref.write (Just { peer, nonce, reply }) context.pending)
+      release _ = liftEffect (Ref.write Nothing context.pending)
+      ping = do
+        liftEffect $ catchException (const (pure unit)) (transmit context socket peer nonce false)
+        parOneOf [ Just <$> AVar.read reply, delay (Milliseconds 350.0) $> Nothing ]
+  bracket acquire release \_ -> ping >>= case _ of
+    Nothing -> ping
+    result -> pure result

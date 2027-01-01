@@ -4,9 +4,9 @@ package:
     strict: true
   dependencies:
     - aff
+    - aff-promise
     - arrays
     - avar
-    - connectrpc
     - control
     - effect
     - either
@@ -15,6 +15,7 @@ package:
     - maybe
     - nullable
     - ordered-collections
+    - parallel
     - prelude
     - protobuf
     - refs
@@ -24,15 +25,11 @@ package:
     strict: true
     main: Test.Cluster
     dependencies:
-      - aff-promise
       - console
 workspace:
   packageSet:
     registry: 88.0.1
   extraPackages:
-    connectrpc:
-      git: https://github.com/zero-deps/purescript-connectrpc.git
-      ref: cb5c8604f706a9f9964ac68e27ae7534ab3b21c8
     protobuf:
       git: https://github.com/zero-deps/purescript-protobuf.git
       ref: 82786282d9cc46f747f527b1d8090c98459d4e64
