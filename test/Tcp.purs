@@ -183,12 +183,15 @@ verify = do
     for_ [ opening { expansion = group [ tree ] [] }
          , opening { expansion = group [] [ tree ] }
          , opening { changes = [ a ] }
+         , opening { target = 1 }
          , opening { finished = true }
          ] rejectHeader
 
     -- The parent digest authenticates every inline record. Reject a
     -- malformed or reordered list before applying any valid prefix.
     let candidates leaves = initial (request { firstLevel = inline [] leaves })
+        hint n = Bytes.fromArray ([ n ] <> Array.replicate (2 * n) 0)
+    rejectHeader ((candidates [ a, b, c ]) { hints = hint 2 })
     for_ [ [ a, moved, c ], [ a, b { port = 0 }, c ], [ a, b, b, c ]
          , [ b, a, c ], [ a, c ] ] (rejectHeader <<< candidates)
     rejectHeader (initial (request { firstLevel = inline [ shared ] [ a, b, c ] }))
@@ -290,6 +293,8 @@ verify = do
          , final { changes = [ a ] }
          , final { finished = false }
          , final { header = notNull request }
+         , final { hints = hint 2 }
+         , final { target = 1 }
          ] \bad -> do
       malformed <- frame bad
       rejectAfter narrowAnswer [ wide, malformed ] false []
@@ -335,6 +340,15 @@ verify = do
     liftEffect (Ref.write (wideTree newParent) local)
     for_ [ [ sibling ], [ oldParent, sibling ], [ wrongSibling, oldParent ], [ sibling, oldParent, newB2 ]
          , [ sibling, oldParent, oldB2, oldB2 ] ] (rejectHeader <<< preview)
+    -- The two unexpanded parents need exactly two complete hint groups.
+    -- A group cannot have fewer than two children or exceed its parent count.
+    let hintsForBoth = Bytes.concatAll [ hint 2, hint 2 ]
+    for_ [ hint 2, Bytes.concatAll [ hint 1, hint 2 ], Bytes.concatAll [ hint 3, hint 2 ]
+         , Bytes.slice hintsForBoth 0 (Bytes.length hintsForBoth - 1), Bytes.concatAll [ hintsForBoth, hint 2 ]
+         ] \hints -> rejectHeader ((preview []) { hints = hints })
+    -- After disclosing both parents, only B2 remains. Even valid hint
+    -- lengths cannot excuse a B proof from a different membership view.
+    rejectHeader ((preview [ sibling, newParent ]) { hints = hint 2 })
     let matching leaves = (preview [])
           { expansion = { branches: [], speculative: [ inline [] leaves, level oldParent ] } }
     for_ [ [ a, other { port = 7949 } ], [ other, a ], [ a, other, other ] ] (rejectHeader <<< matching)

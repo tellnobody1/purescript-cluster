@@ -89,16 +89,23 @@ wire response branches heartbeat rootAck = do
     && toMaybe (Wire.syncFrameCodec.decode fullBytes) == Just (request full))
     "Maximum first level did not fit in a single TCP frame"
 
-  -- The empty expansion contains an explicit empty speculative group.
+  -- Empty speculative and routing fields still have explicit presence.
   let expansion = Bytes.fromArray [ 18, 2, 18, 0 ]
-      pending = Bytes.fromArray [ 32, 0 ]
-      finished = Bytes.fromArray [ 32, 1 ]
+      noHints = Bytes.fromArray [ 42, 0 ]
+      noTarget = Bytes.fromArray [ 48, 0 ]
+      pending = Bytes.concatAll [ Bytes.fromArray [ 32, 0 ], noHints, noTarget ]
+      done = Bytes.fromArray [ 32, 1 ]
+      finished = Bytes.concatAll [ done, noHints, noTarget ]
       ack = Wire.emptyFrame { finished = true }
       malformed parts = check (toMaybe (Wire.syncFrameCodec.decode (Bytes.concatAll parts)) == Nothing)
         "Accepted a malformed sync frame"
   fixture Wire.syncFrameCodec ack (Bytes.concatAll [ expansion, finished ])
-  for_ [ [ expansion ], [ finished ], [ expansion, expansion, finished ]
-       , [ expansion, pending, finished ], [ expansion, Bytes.fromArray [ 32, 2 ] ]
+  for_ [ [ expansion, noHints, noTarget ], [ finished ], [ expansion, expansion, finished ]
+       , [ expansion, done, finished ], [ expansion, Bytes.fromArray [ 32, 2 ], noHints, noTarget ]
+       , [ expansion, done ], [ expansion, done, noHints ], [ expansion, done, noTarget ]
+       , [ expansion, finished, noHints ], [ expansion, finished, noTarget ]
+       , [ expansion, done, noHints, Bytes.fromArray [ 48 ], Encode.signedVarint32 (-1) ]
+       , [ expansion, done, Bytes.fromArray [ 42, 1, 0, 48, 1 ] ]
        , [ Bytes.fromArray [ 18, 0 ], finished ], [ Bytes.fromArray [ 18, 4, 18, 0, 18, 0 ], finished ]
        ] malformed
   -- Two 4 KiB sets of inline records fill the shared budget. Extending
@@ -113,6 +120,22 @@ wire response branches heartbeat rootAck = do
   fixture Wire.syncFrameCodec exact (Bytes.concatAll [ pair body body, pending ])
   let padded = Bytes.concatAll [ Bytes.fromArray [ 138, 0 ], Bytes.slice body 1 (Bytes.length body) ]
   malformed [ pair padded body, pending ]
+  -- Include the tag and variable-length prefix of nonempty routing fields.
+  -- Test the decoder even without a header or inline records.
+  let vector n = Bytes.fromArray (Array.replicate n 123)
+      hinted = Wire.emptyFrame { hints = vector 8189 }
+      mixedBudget = exact { expansion = { branches: [ inline ], speculative: [] }, hints = vector 4093 }
+  check (Wire.hintSize 127 == 129 && Wire.hintSize 128 == 131
+      && Wire.targetSize 127 == 2 && Wire.targetSize 128 == 3)
+    "Incorrect routing varint size"
+  for_ [ hinted, mixedBudget ] \frame -> do
+    bytes <- encode Wire.syncFrameCodec frame
+    check (Wire.speculativeSize frame == Just Wire.speculativeBudget
+      && toMaybe (Wire.syncFrameCodec.decode bytes) == Just frame) "Rejected hints exactly at the shared limit"
+    more <- encode Wire.syncFrameCodec (frame { hints = vector (Bytes.length frame.hints + 1) })
+    malformed [ more ]
+  targeted <- encode Wire.syncFrameCodec (exact { target = 1 })
+  malformed [ targeted ]
   -- These short headers have a single-byte length. Omit their last
   -- field and adjust that length to check first_level presence.
   for_ [ Merkle.empty, leaf ] \tree -> do

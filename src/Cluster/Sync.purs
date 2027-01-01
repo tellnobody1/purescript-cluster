@@ -4,6 +4,8 @@ import Prelude
 
 import Cluster.Expansion (Known)
 import Cluster.Expansion as Expansion
+import Cluster.Hints (Hints)
+import Cluster.Hints as Hints
 import Cluster.Membership (Change, Membership, normalizeChange, validId)
 import Cluster.Merkle (Summary, Tree)
 import Cluster.Merkle as Merkle
@@ -192,14 +194,14 @@ disclose update comparison = prepare (map mark comparison.items <> comparison.re
   mark (Expand pair) = Expand (update pair)
   mark task = task
 
-type Packet = { expansion :: Wire.SyncBranches, next :: Step }
+type Packet = { expansion :: Wire.SyncBranches, target :: Int, next :: Step }
 
 -- Pack the replies to as many already disclosed comparisons as fit. Only
 -- the last group, where we need the peer's answer, can speculate further.
-pack :: Int -> Step -> Aff Packet
-pack capacity = go capacity []
+pack :: Hints -> Int -> Step -> Aff Packet
+pack hints capacity = go capacity []
   where
-  stop branches next = pure { expansion: { branches, speculative: [] }, next }
+  stop branches next = pure { expansion: { branches, speculative: [] }, target: 0, next }
   go remaining acc state@(Compare c) | not (Array.null c.outgoing) = do
     let waiting = not (Array.null c.incoming)
         budget = if waiting then Wire.speculativeBudget else 0
@@ -208,16 +210,18 @@ pack capacity = go capacity []
     if bytes > remaining then stop acc state
     else do
       let branches = acc <> group
+          target = Hints.target hints c.outgoing c.incoming
           -- Allow one more byte for the length of a nonempty speculative group.
-          room = min left (remaining - bytes - 1)
-      { speculative, known } <- Expansion.expand room c.outgoing group
+          room = min left (remaining - bytes - 1) - Wire.targetSize target
+      { speculative, known } <- Expansion.expand room target c.outgoing group
       let next = disclose (\p -> if needsLocal p then p { ours = known } else p) c
-      if waiting then pure { expansion: { branches, speculative }, next }
+      if waiting then pure
+        { expansion: { branches, speculative }, target: if Array.null speculative then 0 else target, next }
       else go (remaining - bytes) branches next
   go _ acc state = stop acc state
 
-consume :: Step -> Wire.SyncBranches -> Aff Step
-consume state { branches, speculative } = go state branches
+consume :: Step -> Int -> Wire.SyncBranches -> Aff Step
+consume state target { branches, speculative } = go state branches
   where
   go (Compare c) pending | not (Array.null c.incoming) = do
     let { before, after } = Array.splitAt (Array.length c.incoming) pending
@@ -226,7 +230,7 @@ consume state { branches, speculative } = go state branches
     when (waiting && not (Array.null after)) (throwError (error "Premature Merkle branches"))
     when (not waiting && (not (Array.null extra) || any (not <<< Array.null <<< _.leaves) before))
       (throwError (error "Unexpected speculative branches"))
-    known <- Expansion.verify c.incoming before extra
+    { known } <- Expansion.verify (if Array.null after then target else 0) c.incoming before extra
     let next = disclose (\p -> if needsRemote p then p { theirs = known } else p) c
     if Array.null after then pure next else go next after
   go _ _ = throwError (error "Unexpected Merkle branches")
@@ -296,16 +300,16 @@ type Progress = { next :: Step, pending :: Boolean }
 -- A reply can resolve several comparisons and the records they identify.
 -- Size the actual combined frame. If it would overflow, leave the ranges
 -- pending and send only the header or proofs on this turn.
-sendFrame :: Channel -> (Membership -> Effect Unit) -> Nullable Wire.SyncHeader -> Progress -> Aff Progress
-sendFrame channel apply header { next: state, pending } = do
+sendFrame :: Channel -> (Membership -> Effect Unit) -> Nullable Wire.SyncHeader -> Hints -> Progress -> Aff Progress
+sendFrame channel apply header hints { next: state, pending } = do
   let base = Wire.emptyFrame { header = header }
   packet <- case state of
     Compare _ -> do
       empty <- encode Wire.syncFrameCodec base
       -- Allow the expansion length prefix to grow from one to three bytes.
-      pack (maxPayload - Bytes.length empty - 2) state
-    _ -> pure { expansion: base.expansion, next: state }
-  let frame = base { expansion = packet.expansion }
+      pack hints (maxPayload - Bytes.length empty - 2) state
+    _ -> pure { expansion: base.expansion, target: 0, next: state }
+  let frame = base { expansion = packet.expansion, target = packet.target }
       send changes resolution = encode Wire.syncFrameCodec
         (frame { changes = changes, finished = complete resolution.next })
       commit bytes { next, saves, sent } = do
@@ -341,8 +345,9 @@ sendFrame channel apply header { next: state, pending } = do
 acceptFrame :: Channel -> (Membership -> Effect Unit) -> Progress -> Wire.SyncFrame -> Aff Progress
 acceptFrame channel apply { next: state, pending } frame = do
   let { expansion, changes, finished } = frame
-  afterProof <- if Array.null expansion.branches && Array.null expansion.speculative then pure state
-    else consume state expansion
+  afterProof <- if Array.null expansion.branches && Array.null expansion.speculative && frame.target == 0
+    then pure state
+    else consume state frame.target expansion
   { table, next } <- case afterProof of
     _ | Array.null changes -> pure { table: Map.empty, next: afterProof }
     Records ranges -> verifyRecords ranges changes
@@ -362,10 +367,12 @@ walk channel apply = step
   where
   step _ { next: Done } = pure unit
   step turn { next, pending } =
-    if sending turn next then sendFrame channel apply null { next, pending: not turn && pending } >>= step false
+    if sending turn next then
+      sendFrame channel apply null Map.empty { next, pending: not turn && pending } >>= step false
     else do
       frame <- readFrame channel
-      when (isJust (toMaybe frame.header) || (Array.null frame.expansion.branches && Array.null frame.changes))
+      when (isJust (toMaybe frame.header) || Bytes.length frame.hints /= 0 || frame.target /= 0
+        || (Array.null frame.expansion.branches && Array.null frame.changes))
         (throwError (error "Expected a comparison or membership records"))
       acceptFrame channel apply { next, pending: turn && pending } frame >>= step true
   sending turn (Compare c) = Array.null c.incoming || (turn && not (Array.null c.outgoing))
@@ -391,22 +398,26 @@ exchange channel { local, current } expected apply = do
       tree <- liftEffect current
       let { value: first, accum: room } = Expansion.offer Wire.speculativeBudget tree
       -- Even the widest first level plus 8 KiB fits in a header.
-      { known, speculative } <- Expansion.expand room [ tree ] [ first ]
+      { known, speculative, frontier, remaining } <- Expansion.expand room 0 [ tree ] [ first ]
+      let hints = Hints.encode remaining frontier
       channel.checkEnd
       encode Wire.syncFrameCodec (Wire.emptyFrame
-        { header = advertise tree peer first, expansion = { branches: [], speculative } }) >>= channel.send
+        { header = advertise tree peer first, expansion = { branches: [], speculative }, hints = hints }) >>= channel.send
       { header, frame } <- receive
+      when (Bytes.length frame.hints /= 0 || (frame.target /= 0 && Bytes.length hints == 0))
+        (throwError (error "Unexpected Merkle routing in reply"))
       unless (Array.null header.firstLevel.leaves) (throwError (error "Unexpected inline reply header"))
-      theirs <- Expansion.verify [ header.root ] [ header.firstLevel ] []
-      let initial = start tree header.root known theirs
+      reply <- Expansion.verify 0 [ header.root ] [ header.firstLevel ] []
+      let initial = start tree header.root known reply.known
       acceptFrame channel apply initial frame >>= walk channel apply true
     Nothing -> do
       { header, frame } <- receive
-      unless (Array.null frame.expansion.branches && Array.null frame.changes && not frame.finished)
+      unless (Array.null frame.expansion.branches && Array.null frame.changes && not frame.finished && frame.target == 0)
         (throwError (error "Unexpected initial sync contents"))
-      theirs <- Expansion.verify [ header.root ] [ header.firstLevel ] frame.expansion.speculative
+      opening <- Expansion.verify 0 [ header.root ] [ header.firstLevel ] frame.expansion.speculative
+      hints <- maybe (throwError (error "Invalid Merkle hints")) pure (Hints.decode frame.hints opening.frontier)
       tree <- liftEffect current
       let first = Expansion.branch tree
           ours = { branches: Map.singleton (Merkle.summary tree).prefix first.children, leaves: Map.empty }
-          initial = start tree header.root ours theirs
-      sendFrame channel apply (advertise tree header.sender first) initial >>= walk channel apply false
+          initial = start tree header.root ours opening.known
+      sendFrame channel apply (advertise tree header.sender first) hints initial >>= walk channel apply false

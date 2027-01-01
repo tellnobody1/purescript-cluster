@@ -69,24 +69,34 @@ index known parents children group =
      , leaves: foldl insert known.leaves (Array.concatMap _.leaves group)
      }
 
--- The mandatory inline fields have been charged already. Every additional
--- level is charged once as a whole, including any leaves it contains.
-expand :: Int -> Array Tree -> Array Wire.Branch -> Aff { speculative :: Array Wire.Branch, known :: Known }
-expand room parents group = go room parents [] (remember empty parents group)
+-- A target narrows only the first speculative level. Both sides still
+-- index every child of the required proof for the ordinary comparison.
+focus :: forall a. Int -> Array a -> Aff (Array a)
+focus 0 nodes = pure nodes
+focus target nodes = case Array.index nodes (target - 1) of
+  Just child -> pure [ child ]
+  Nothing -> throwError (error "Invalid Merkle target")
+
+-- The mandatory inline fields and target have been charged already.
+-- Return the first unexpanded level so the initiator can offer hints.
+expand :: Int -> Int -> Array Tree -> Array Wire.Branch ->
+  Aff { speculative :: Array Wire.Branch, known :: Known, frontier :: Array Tree, remaining :: Int }
+expand room target parents group = do
+  first <- if room <= 0 then pure [] else focus target (internal parents)
+  go room first [] (remember empty parents group)
   where
+  internal = Array.filter (\t -> (Merkle.summary t).count > 1) <<< Array.concatMap Merkle.children
   remember known trees = index known (map Merkle.summary trees) (map (map Merkle.summary <<< Merkle.children) trees)
-  go remaining _ speculative known | remaining <= 0 = pure { speculative, known }
-  go remaining level speculative known = do
-    let next = Array.filter (\t -> (Merkle.summary t).count > 1) (Array.concatMap Merkle.children level)
-        count = foldl (\total t -> total + Array.length (Merkle.children t)) 0 next
-        done = pure { speculative, known }
+  go remaining frontier speculative known = do
+    let count = foldl (\total t -> total + Array.length (Merkle.children t)) 0 frontier
+        done = pure { speculative, known, frontier, remaining }
     -- Even a one-character tombstone needs 13 bytes with its field wrapper.
-    if Array.null next || count * 13 > remaining then done
+    if Array.null frontier || count * 13 > remaining then done
     else do
-      let branches = (select remaining next).value
+      let branches = (select remaining frontier).value
       bytes <- size branches
       if bytes > remaining then done
-      else go (remaining - bytes) next (speculative <> branches) (remember known next branches)
+      else go (remaining - bytes) (internal frontier) (speculative <> branches) (remember known frontier branches)
 
 -- Merge without sorting. An out-of-order entry or repeated edge in either
 -- list must still fail the ordered Merkle verification.
@@ -107,9 +117,10 @@ reconstruct { children, leaves }
     | x.prefix < y.prefix = Cons x (merge xt ys)
     | otherwise = Cons y (merge xs yt)
 
--- Even matching siblings must prove their children. A nonempty suffix
--- commits the sender to every internal node of the next level, in order.
-verify :: Array Summary -> Array Wire.Branch -> Array Wire.Branch -> Aff Known
+-- Verify every disclosed branch against the full parent digest, even
+-- matching siblings. Only descend from a target after verifying its parent.
+verify :: Int -> Array Summary -> Array Wire.Branch -> Array Wire.Branch ->
+  Aff { known :: Known, frontier :: Array Summary }
 verify = go empty
   where
   valid parent children
@@ -117,13 +128,16 @@ verify = go empty
     | otherwise = Merkle.valid parent && Array.null children
   invalid :: forall a. Aff a
   invalid = throwError (error "Invalid Merkle expansion")
-  go known parents group extra = do
+  go known target parents group extra = do
     when (Array.null parents || Array.length group /= Array.length parents) invalid
     children <- maybe invalid pure (traverse reconstruct group)
     unless (all identity (Array.zipWith valid parents children)) invalid
     let disclosed = index known parents children group
-    if Array.null extra then pure disclosed
+        frontier = Array.filter (\s -> s.count > 1) (Array.concat children)
+    if Array.null extra then do
+      when (target /= 0) invalid
+      pure { known: disclosed, frontier }
     else do
-      let next = Array.filter (\s -> s.count > 1) (Array.concat children)
-          { before, after } = Array.splitAt (Array.length next) extra
-      go disclosed next before after
+      next <- focus target frontier
+      let { before, after } = Array.splitAt (Array.length next) extra
+      go disclosed 0 next before after

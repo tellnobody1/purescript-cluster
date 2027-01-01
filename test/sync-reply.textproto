@@ -30,3 +30,5 @@ expansion { speculative {} }
 changes { id: "a" host: "127.0.0.1" port: 7946 revision: 1 removed: false }
 changes { id: "b" host: "" port: 0 revision: 4294967295 removed: true }
 finished: true
+hints: ""
+target: 0

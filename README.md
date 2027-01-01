@@ -97,10 +97,10 @@ run config = bracket (Cluster.open config) (liftEffect <<< Cluster.close) \clust
    remains a gossip contact after removal so separated peers can reconcile.
    Remove obsolete seeds from configuration when decommissioning them.
 
-**Upgrade all peers together.** Inline leaf records change the Protobuf
-encoding of Merkle branches. TCP synchronization requires the new format
-on both peers. The UDP heartbeat, membership storage contract and public
-API are unchanged.
+**Upgrade all peers together.** Every TCP frame now requires the Protobuf
+fields `hints` and `target`, even when empty or zero. Older frames are
+rejected. The UDP heartbeat, membership storage contract and public API
+are unchanged.
 
 ## What happens on a tick
 
@@ -156,12 +156,15 @@ limit. The sender pauses when the socket's write buffer fills.
 1. Each peer captures an immutable view. Its first frame includes a header
    with the cluster ID, sender, recipient, root and ordered child summaries.
    Empty trees and single records carry an empty first level. The initiator
-   can include speculative branches. If the roots match, the responder
-   finishes in its first frame and neither peer needs to save anything.
+   can include speculative branches and compact hints for the next level.
+   If the roots match, the responder finishes in its first frame and
+   neither peer needs to save anything.
 2. Peers walk differing prefixes in ID order. Starting with the response
    header, each frame can carry the proofs for several comparisons. A peer
    that needs more information can include additional complete levels below
-   its last required group. A matching subtree needs no reply.
+   its last required group. In the opening reply, the responder can use
+   the hints to focus those extra levels on a single child. A matching
+   subtree needs no reply.
 3. While waiting for the other peer's summaries, the sender can replace
    individual leaf summaries with complete records. It does so only when
    the encoded record is smaller and fits the speculative budget. This
@@ -187,20 +190,40 @@ limit. The sender pauses when the socket's write buffer fills.
    with `finished = true` and no header, branches or changes. A disconnect
    cannot substitute for an acknowledgment.
 
-The **8 KiB speculative budget** is shared per frame. It covers the entire
-encoded `expansion.speculative` group plus the encoded `leaves` fields in
-the first level and required proofs. Inline records inside speculative
-branches count once. The sender adds complete levels in breadth-first
-order while they fit. Required summaries and explicit changes count only
-toward the 64 KiB frame limit.
+The **8 KiB speculative budget** is shared per frame. It covers the encoded
+`expansion.speculative` group, the encoded `leaves` fields in the first level
+and required proofs, and each nonempty `hints` or nonzero `target` field
+including its tag. Inline records inside speculative branches count once.
+Required summaries and explicit changes count only toward the 64 KiB frame
+limit.
 
-In the 50,000-member test, the initiator narrows the difference to
-`member-09990` through `member-09999` and includes those ten records in
-the third frame of the exchange. They occupy 340 bytes in place of 560 bytes
-of leaf summaries. With a newer `member-09999` on the initiator, the
-responder saves just that update and confirms it in frame four. If the
-responder has the newer record, frame four includes it and frame five
-acknowledges persistence.
+### Compact Merkle hints
+
+The initiator adds complete levels in breadth-first order while they fit.
+If the next level has branches to choose between and all its hints fit,
+the initiator sends one child count byte per unexpanded internal parent
+followed by the first two bytes of each child's SHA-256 digest in order.
+The receiver already knows the parent prefixes from the verified levels.
+
+For a single aligned parent with one differing internal child, the responder
+can spend its budget expanding just that child and its descendants. The
+`target` field identifies the child by its one-based position among the
+internal children. Zero selects the whole level. Missing, matching or
+ambiguous hints fall back to the ordinary comparison.
+
+**Only full SHA-256 digests establish equality.** Both peers compare all
+siblings in the required proofs. A stale hint or a shared two-byte prefix
+can cost another comparison. It cannot skip a difference, validate a record
+or acknowledge a save.
+
+In the [50,000-member test](test/Pipeline.purs), 500 hints across 50 parents
+occupy 1,050 bytes before Protobuf framing. The responder expands `member-099`
+and includes 100 candidate records in frame two. When its `member-09999` is
+newer, the initiator saves just that record and acknowledges it with the
+remaining proofs in frame three. When the initiator has the newer record,
+it sends the update in frame three and the responder confirms persistence
+in frame four. Hints add bytes to an equal-root TCP exchange. A successful
+UDP root match still skips TCP entirely.
 
 A disconnect, malformed frame or failed save leaves earlier batches committed.
 The next exchange compares the current roots and skips records that already

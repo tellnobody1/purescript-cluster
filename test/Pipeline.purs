@@ -33,13 +33,15 @@ derive instance Eq Frame
 ack :: Frame
 ack = Final Plain 0
 
-describe :: Uint8Array -> Aff Frame
+type Observation = { frame :: Frame, wire :: Wire.SyncFrame }
+
+describe :: Uint8Array -> Aff Observation
 describe bytes = do
   check (Bytes.length bytes <= Sync.maxPayload) "Pipelined frame exceeded 64 KiB"
   case toMaybe (Wire.syncFrameCodec.decode bytes) of
     Nothing -> throwError (error "Unrecognized pipeline frame")
-    Just frame@{ header, expansion, changes, finished } -> do
-      check (maybe false (_ <= 8192) (Wire.speculativeSize frame)) "Speculation exceeded 8 KiB"
+    Just wire@{ header, expansion, changes, finished } -> do
+      check (maybe false (_ <= 8192) (Wire.speculativeSize wire)) "Speculation exceeded 8 KiB"
       let required = Array.length expansion.branches
           extra = Array.length expansion.speculative
           inline = foldl (\n b -> n + Array.length b.leaves) 0 (expansion.branches <> expansion.speculative)
@@ -47,36 +49,46 @@ describe bytes = do
             Just h -> Header required extra (inline + Array.length h.firstLevel.leaves)
             Nothing | required == 0 && extra == 0 -> Plain
             Nothing -> Comparison required extra inline
-      pure ((if finished then Final else More) proof (Array.length changes))
+      pure { frame: (if finished then Final else More) proof (Array.length changes), wire }
 
 build :: Array Change -> Merkle.Tree
 build = foldl (flip Merkle.insert) Merkle.empty
 
 type Side = { tree :: Merkle.Tree, expected :: Array Change }
 
+data Scenario = Normal | DropAck | FailSave | StaleHints Uint8Array
+
 -- Two single-slot channels exercise backpressure and reveal mismatched
 -- send/receive decisions. The final proof itself can acknowledge a save.
-exchangePeers :: Side -> Side -> Boolean -> Aff (Array Frame)
-exchangePeers client server dropAck = do
+exchangePeers :: Side -> Side -> Scenario -> Aff (Array Observation)
+exchangePeers client server scenario = do
   requests <- AVar.empty
   responses <- AVar.empty
   frames <- liftEffect (Ref.new [])
   let disconnected = "Dropped persistence acknowledgment"
+      unavailable = "Storage unavailable"
       peer nodeId remote inbox outbox { tree, expected } = do
         applied <- liftEffect (Ref.new [])
         let verifySaves = do
               saved <- liftEffect (Ref.read applied)
               check (saved == expected) "Unexpected or uncommitted records in pipelined repair"
             send bytes = do
-              frame <- describe bytes
+              observation@{ frame, wire } <- describe bytes
               case frame of
                 Final _ 0 -> verifySaves
                 _ -> pure unit
-              liftEffect (Ref.modify_ (flip Array.snoc frame) frames)
-              AVar.put (if dropAck && frame == ack then Nothing else Just bytes) outbox
+              liftEffect (Ref.modify_ (flip Array.snoc observation) frames)
+              payload <- case scenario of
+                DropAck | frame == ack -> pure Nothing
+                StaleHints hints | Bytes.length wire.hints > 0 ->
+                  Just <$> encode Wire.syncFrameCodec (wire { hints = hints })
+                _ -> pure (Just bytes)
+              AVar.put payload outbox
             receive = AVar.take inbox >>= maybe (throwError (error disconnected)) pure
             session = { local: { clusterId: "test", nodeId }, current: pure tree }
-            accept rows = Ref.modify_ (_ <> Array.fromFoldable rows) applied
+            accept rows = case scenario of
+              FailSave -> throw unavailable
+              _ -> Ref.modify_ (_ <> Array.fromFoldable rows) applied
         Sync.exchange { send, receive, checkEnd: pure unit } session remote accept
         verifySaves
       both = parSequence_
@@ -85,16 +97,20 @@ exchangePeers client server dropAck = do
         ]
   result <- parOneOf
     [ attempt both, delay (Milliseconds 5000.0) $> Left (error "Pipelined exchange stalled") ]
-  if dropAck then check (either ((_ == disconnected) <<< message) (const false) result)
-    "Returned without waiting for the earlier batch's persistence acknowledgment"
-  else either throwError pure result
+  let failed reason = check (either ((_ == reason) <<< message) (const false) result)
+        ("Missing expected pipeline failure " <> reason)
+  case scenario of
+    DropAck -> failed disconnected
+    FailSave -> failed unavailable
+    _ -> either throwError pure result
   liftEffect (Ref.read frames)
 
 exchange :: Merkle.Tree -> Array Change -> Boolean -> Aff (Array Frame)
 exchange before changes upload =
   let sender = { tree: foldl (flip Merkle.insert) before changes, expected: [] }
       recipient = { tree: before, expected: Array.sortWith _.id changes }
-  in if upload then exchangePeers sender recipient false else exchangePeers recipient sender false
+      run = if upload then exchangePeers sender recipient else exchangePeers recipient sender
+  in map _.frame <$> run Normal
 
 branch :: Merkle.Tree -> Wire.Branch
 branch tree = { children: map Merkle.summary (Merkle.children tree), leaves: [] }
@@ -110,7 +126,11 @@ inlineHeader tree firstLevel = Wire.emptyFrame
 rejectHeader :: Merkle.Tree -> Merkle.Tree -> Maybe String -> Wire.SyncBranches -> Aff Unit
 rejectHeader local remote target expansion = do
   let finished = target /= Nothing && Merkle.summary local == Merkle.summary remote
-  bytes <- encode Wire.syncFrameCodec ((replyHeader remote) { expansion = expansion, finished = finished })
+  rejectFrame local target ((replyHeader remote) { expansion = expansion, finished = finished })
+
+rejectFrame :: Merkle.Tree -> Maybe String -> Wire.SyncFrame -> Aff Unit
+rejectFrame local target frame = do
+  bytes <- encode Wire.syncFrameCodec frame
   writes <- liftEffect (Ref.new 0)
   let sent = Ref.modify_ (_ + 1) writes
       session = { local: { clusterId: "test", nodeId: "a" }, current: pure local }
@@ -132,7 +152,7 @@ acknowledgments change = do
         attempted <- liftEffect (Ref.new false)
         let session = { local: { clusterId: "test", nodeId: "a" }, current: pure local }
             send bytes = do
-              frame <- describe bytes
+              { frame } <- describe bytes
               liftEffect (Ref.modify_ (flip Array.snoc frame) sent)
             receive = do
               index <- liftEffect (Ref.modify (_ + 1) reads)
@@ -159,6 +179,71 @@ acknowledgments change = do
   reject Nothing one [ request ] [] true
   for_ [ [], [ finished ], [ replyHeader one ] ] \replies ->
     reject (Just "b") two replies [ More (Header 0 0 2) 0 ] false
+
+-- One changed leaf among 50,000 five-digit IDs. The opening covers 50
+-- parents with ten hints each. The tenth child of member-09 differs.
+hintedRepair :: Merkle.Tree -> Change -> Change -> Aff Unit
+hintedRepair members first last = do
+  let current = Merkle.insert last members
+      source = { tree: current, expected: [] }
+      receiver = { tree: members, expected: [ last ] }
+      headers = [ More (Header 0 5 0) 0, More (Header 2 11 100) 0 ]
+      upload = headers <> [ Final (Comparison 3 0 0) 1 ]
+      download = headers <> [ Final (Comparison 3 0 0) 0 ]
+      packet frames i = maybe (throwError (error "Missing pipeline frame")) (pure <<< _.wire) (Array.index frames i)
+  sent <- exchangePeers source receiver Normal
+  received <- exchangePeers receiver source Normal
+  check (map _.frame sent == upload <> [ ack ] && map _.frame received == download)
+    "Expected four upload frames and three download frames with targeted inline leaves"
+  for_ [ sent, received ] \frames -> do
+    opening <- packet frames 0
+    response <- packet frames 1
+    check (Bytes.length opening.hints == 1050 && response.target == 10)
+      "Expected a compact frontier and a proof for member-099"
+
+  -- The final download proof doubles as the persistence acknowledgment.
+  -- A failed save must suppress either form of acknowledgment.
+  failedDownload <- exchangePeers receiver source FailSave
+  failedUpload <- exchangePeers source receiver FailSave
+  check (map _.frame failedDownload == headers && map _.frame failedUpload == upload)
+    "Acknowledged a targeted repair before persistence"
+
+  -- Replay a genuine targeted reply with its parent changed, its proof
+  -- omitted, or its winning leaf modified. All must fail before saving.
+  reply <- packet received 1
+  let alter row = if row == last then row { revision = 3.0 } else row
+      changed = map (\b -> b { leaves = map alter b.leaves }) reply.expansion.speculative
+      withProof proof = reply { expansion = reply.expansion { speculative = proof } }
+  for_ [ reply { target = 1 }, reply { target = 11 }, withProof [], withProof changed ]
+    (rejectFrame members (Just "b"))
+
+  -- Replay hints that already include the last change. Even if every
+  -- hint matches, the differing parent still needs a full comparison.
+  opening <- packet sent 0
+  matching <- exchangePeers receiver source (StaleHints opening.hints)
+  fallback <- packet matching 1
+  check (fallback.target == 0) "Expected ordinary expansion for matching hints"
+
+  -- With two changes, the stale hints predict only the first. Both
+  -- changes must still be verified and saved in order.
+  let behind = { tree: members, expected: [ first, last ] }
+      ahead = { tree: Merkle.insert first current, expected: [] }
+  stale <- exchangePeers behind ahead (StaleHints opening.hints)
+  targeted <- packet stale 1
+  check (targeted.target == 1) "Expected the stale hint to select only member-090"
+  multiple <- exchangePeers behind ahead Normal
+  untargeted <- packet multiple 1
+  check (untargeted.target == 0) "Expected ordinary expansion for multiple differing children"
+
+  -- An ID ending at the hinted parent uses the first edge. It gets a
+  -- hint, but the response still numbers only the ten internal children.
+  let terminal = first { id = "member-09" }
+      extend side = side { tree = Merkle.insert terminal side.tree }
+  mixed <- exchangePeers (extend receiver) (extend source) Normal
+  mixedOpening <- packet mixed 0
+  mixedResponse <- packet mixed 1
+  check (Bytes.length mixedOpening.hints == 1052 && mixedResponse.target == 10)
+    "A terminal edge shifted the target away from the changed branch"
 
 verify :: Aff Unit
 verify = do
@@ -205,22 +290,15 @@ verify = do
   let batch = map (row <<< append "a" <<< show) (Array.range 100 508)
       client = { tree: build [ row "b1", newer "b2" ], expected: batch }
       server = { tree: build (batch <> [ row "b1", row "b2" ]), expected: [ newer "b2" ] }
-  for_ [ false, true ] \dropAck -> do
-    consecutive <- exchangePeers client server dropAck
-    check (consecutive ==
+  for_ [ Normal, DropAck ] \scenario -> do
+    consecutive <- exchangePeers client server scenario
+    check (map _.frame consecutive ==
       [ More (Header 0 0 2) 0, More (Header 0 0 0) 409, Final (Comparison 1 0 0) 0, ack ])
       "Expected the final proof and an acknowledgment for the preceding batch"
 
-  -- One changed leaf among 50,000 five-digit IDs. Both headers can
-  -- speculate one full level. Only the differing path needs replies.
   let member i = row ("member-" <> String.takeRight 5 ("0000" <> show i))
       members = build (map member (Array.range 0 49999))
-      start = [ More (Header 0 5 0) 0, More (Header 2 10 0) 0, More (Comparison 3 0 10) 0 ]
-  for_ [ true, false ] \upload -> do
-    repair <- exchange members [ newer "member-09999" ] upload
-    let expected = if upload then [ Final (Comparison 1 0 0) 0 ] else [ Final (Comparison 1 0 0) 1, ack ]
-    check (repair == start <> expected)
-      "Expected ten candidates and a single winning record in four or five frames"
+  hintedRepair members (newer "member-09000") (newer "member-09999")
 
   -- The 23-byte inline Z and 8,169-byte speculative group fit together.
   -- Extending one summary by one byte must displace the complete group.

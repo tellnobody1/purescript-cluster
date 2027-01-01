@@ -17,3 +17,5 @@ expansion {
   }
 }
 finished: false
+hints: ""
+target: 0

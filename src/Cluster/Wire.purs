@@ -1,6 +1,7 @@
 module Cluster.Wire
   ( SyncFrame, SyncHeader, Branch, SyncBranches, Heartbeat, Kind(..)
-  , emptyFrame, syncFrameCodec, branchCodec, branchGroupCodec, speculativeBudget, speculativeSize, heartbeatCodec
+  , emptyFrame, syncFrameCodec, branchCodec, branchGroupCodec, speculativeBudget, speculativeSize
+  , hintSize, targetSize, heartbeatCodec
   ) where
 
 import Prelude
@@ -12,6 +13,7 @@ import Data.Either (Either(..), note)
 import Data.Foldable (all)
 import Data.Maybe (Maybe(..), isNothing, maybe)
 import Data.Nullable (Nullable, notNull, null, toMaybe, toNullable)
+import Proto.Encode as Encode
 import Proto.Message (Encoder, Field, Message, alternative, boolean, byteString, choice, field, int32, message, optional, repeated, required, string, uint32)
 import Proto.Uint8Array (Uint8Array)
 import Proto.Uint8Array as Bytes
@@ -26,12 +28,14 @@ type SyncHeader =
 type SyncFrame =
   { header :: Nullable SyncHeader, expansion :: SyncBranches
   , changes :: Array Change, finished :: Boolean
+  , hints :: Uint8Array, target :: Int
   }
 
 emptyFrame :: SyncFrame
 emptyFrame =
   { header: null, expansion: { branches: [], speculative: [] }
   , changes: [], finished: false
+  , hints: Bytes.fromArray [], target: 0
   }
 
 data Kind = Probe Boolean | Ack Uint8Array
@@ -87,6 +91,15 @@ branchGroupCodec = message $ field "branches" identity (repeated 1 branchCodec)
 speculativeBudget :: Int
 speculativeBudget = 8 * 1024
 
+-- Charge each full field, including its one-byte tag, when in use.
+hintSize :: Int -> Int
+hintSize 0 = 0
+hintSize len = 1 + Bytes.length (Encode.unsignedVarint32 len) + len
+
+targetSize :: Int -> Int
+targetSize 0 = 0
+targetSize target = 1 + Bytes.length (Encode.signedVarint32 target)
+
 -- A repeated field has the same size when collected into one branch.
 -- The speculative group already includes its own leaves and wrappers.
 speculativeSize :: SyncFrame -> Maybe Int
@@ -95,7 +108,7 @@ speculativeSize frame = do
       leaves = first <> Array.concatMap _.leaves frame.expansion.branches
   inline <- toMaybe (branchCodec.encode { children: [], leaves })
   extra <- toMaybe (branchGroupCodec.encode frame.expansion.speculative)
-  pure (Bytes.length inline + Bytes.length extra)
+  pure (Bytes.length inline + Bytes.length extra + hintSize (Bytes.length frame.hints) + targetSize frame.target)
 
 -- Check the original length-delimited payload before decoding any of its
 -- branches. Re-encoding would lose padding from noncanonical varints.
@@ -117,14 +130,16 @@ syncBranchesCodec = message $
 
 frameCodec :: Message SyncFrame
 frameCodec = message $
-  (\header expansion changes finished -> { header, expansion, changes, finished })
+  (\header expansion changes finished hints target -> { header, expansion, changes, finished, hints, target })
     <$> field "header" _.header (optional 1 syncHeaderCodec)
     <*> field "expansion" _.expansion (exactlyOnce 2 syncBranchesCodec)
     <*> field "changes" _.changes (repeated 3 changeCodec)
     <*> field "finished" _.finished (exactlyOnce 4 boolean)
+    <*> field "hints" _.hints (exactlyOnce 5 byteString)
+    <*> field "target" _.target (exactlyOnce 6 int32)
 
 -- Small frames fit by construction. For larger ones the raw group check
--- suffices unless mandatory branches can also contain inline records.
+-- suffices unless there may also be inline records or routing fields.
 -- In that case require canonical bytes so padding or shadowed fields
 -- cannot hide usage from the combined size check.
 syncFrameCodec :: Message SyncFrame
@@ -132,8 +147,12 @@ syncFrameCodec = frameCodec { decode = checked }
   where
   checked bytes = toNullable do
     frame <- toMaybe (frameCodec.decode bytes)
-    if Bytes.length bytes <= speculativeBudget ||
-        (isNothing (toMaybe frame.header) && all (Array.null <<< _.leaves) frame.expansion.branches)
+    let hinted = Bytes.length frame.hints > 0
+        targeted = frame.target /= 0
+    if frame.target < 0 || (hinted && targeted) then Nothing
+    else if Bytes.length bytes <= speculativeBudget ||
+        (not hinted && not targeted && isNothing (toMaybe frame.header)
+          && all (Array.null <<< _.leaves) frame.expansion.branches)
       then Just frame
     else do
       spent <- speculativeSize frame
