@@ -56,7 +56,7 @@ wire header batch heartbeat branches rootAck = do
       level tree = { children: map Merkle.summary (Merkle.children tree) }
       syncHeader tree =
         { clusterId: "test", sender: "a", recipient: "b", root: Merkle.summary tree
-        , firstLevel: level tree, next: []
+        , firstLevel: level tree, expansion: { branches: [], speculative: [] }
         }
       leaf = Merkle.insert a Merkle.empty
   fixture Wire.syncHeaderCodec (syncHeader (Merkle.insert b leaf)) header
@@ -73,31 +73,32 @@ wire header batch heartbeat branches rootAck = do
   for_ [ Merkle.empty, leaf ] \tree -> do
     let value = syncHeader tree
     bytes <- encode Wire.syncHeaderCodec value
-    let base = Bytes.slice bytes 0 (Bytes.length bytes - 4)
-        firstLevel = Bytes.fromArray [ 42, 0 ]
-        next = Bytes.fromArray [ 50, 0 ]
-    check (bytes == Bytes.concatAll [ base, firstLevel, next ]
+    let firstLevel = Bytes.fromArray [ 42, 0 ]
+        expansion = Bytes.fromArray [ 50, 2, 18, 0 ]
+        base = Bytes.slice bytes 0 (Bytes.length bytes - Bytes.length firstLevel - Bytes.length expansion)
+    check (bytes == Bytes.concatAll [ base, firstLevel, expansion ]
       && toMaybe (Wire.syncHeaderCodec.decode bytes) == Just value
+      && toMaybe (Wire.syncHeaderCodec.decode (Bytes.concatAll [ bytes, expansion ])) == Nothing
       && toMaybe (Wire.syncHeaderCodec.decode (Bytes.concatAll [ base, firstLevel ])) == Nothing
-      && toMaybe (Wire.syncHeaderCodec.decode (Bytes.concatAll [ base, next ])) == Nothing)
+      && toMaybe (Wire.syncHeaderCodec.decode (Bytes.concatAll [ base, expansion ])) == Nothing
+      && toMaybe (Wire.syncHeaderCodec.decode (Bytes.concatAll [ base, firstLevel, Bytes.fromArray [ 50, 0 ] ])) == Nothing)
       "Incorrect sync header field presence"
   let child = Merkle.insert (a { id = "aa" }) leaf
       parent = Merkle.insert b child
-      current = [ level parent ]
-      next = [ level child ]
-      reply = (syncHeader parent) { next = next }
-      single = { current, next: [] }
-  fixture Wire.syncBranchesCodec { current, next } branches
-  replyBytes <- encode Wire.syncHeaderCodec reply
-  check (toMaybe (Wire.syncHeaderCodec.decode replyBytes) == Just reply) "Lost the header's next comparison"
+      requiredBranches = [ level parent ]
+      speculative = [ level child ]
+      request = (syncHeader parent) { expansion = { branches: [], speculative } }
+      single = { branches: requiredBranches, speculative: [] }
+  fixture Wire.syncBranchesCodec { branches: requiredBranches, speculative } branches
+  requestBytes <- encode Wire.syncHeaderCodec request
+  check (toMaybe (Wire.syncHeaderCodec.decode requestBytes) == Just request) "Lost the speculative header branches"
   singleBytes <- encode Wire.syncBranchesCodec single
-  let noNext = Bytes.slice singleBytes 0 (Bytes.length singleBytes - 2)
-      noCurrent = Bytes.fromArray [ 18, 0 ]
-  check (singleBytes == Bytes.concatAll [ noNext, noCurrent ]
+  bare <- encode Wire.branchGroupCodec requiredBranches
+  check (singleBytes == Bytes.concatAll [ bare, Bytes.fromArray [ 18, 0 ] ]
     && toMaybe (Wire.syncBranchesCodec.decode singleBytes) == Just single
-    && toMaybe (Wire.syncBranchesCodec.decode noNext) == Nothing
-    && toMaybe (Wire.syncBranchesCodec.decode noCurrent) == Nothing)
-    "Incorrect branch group presence"
+    && toMaybe (Wire.syncBranchesCodec.decode (Bytes.concatAll [ branches, singleBytes ])) == Nothing
+    && toMaybe (Wire.syncBranchesCodec.decode bare) == Nothing)
+    "Incorrect speculative group presence"
   fixture Wire.syncBatchCodec { changes: [ a, b ] } batch
   let probe = { clusterId: "test", sender: "a", recipient: "b", nonce: "00000000-0000-4000-8000-000000000001"
               , kind: Wire.Probe false, changes: [ b ] }

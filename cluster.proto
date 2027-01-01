@@ -26,24 +26,25 @@ message SyncHeader {
   Summary root = 4;
   // Always present. Leaf and empty roots carry an empty branch.
   Branch first_level = 5;
-  // Empty in the request. The reply can start the next comparison.
-  BranchGroup next = 6;
+  // Always present. The request can speculate below the first level.
+  SyncBranches expansion = 6;
 }
 
 message Branch {
   repeated Summary children = 1;
 }
 
-// Only branches needed from this sender, in traversal order.
 message BranchGroup {
   repeated Branch branches = 1;
 }
 
-// Both groups are required. Current must be nonempty. Next is empty
-// when there is no following comparison or it would exceed the frame.
 message SyncBranches {
-  BranchGroup current = 1;
-  BranchGroup next = 2;
+  // Branches required by the comparison, in traversal order.
+  repeated Branch branches = 1;
+  // Exactly once. Complete levels in breadth-first order, up to 8192
+  // encoded bytes inside this group, below the last required comparison
+  // or below first_level in the initiating header.
+  BranchGroup speculative = 2;
 }
 
 // Nonempty batches in strictly increasing ID order across the stream.

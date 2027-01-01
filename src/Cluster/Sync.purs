@@ -2,6 +2,8 @@ module Cluster.Sync (Identity, Session, Channel, maxPayload, exchange) where
 
 import Prelude
 
+import Cluster.Expansion (Known)
+import Cluster.Expansion as Expansion
 import Cluster.Membership (Membership, normalizeChange, validId)
 import Cluster.Merkle (Summary, Tree)
 import Cluster.Merkle as Merkle
@@ -11,7 +13,7 @@ import Data.Foldable (all, foldl)
 import Data.List (List(..))
 import Data.List as List
 import Data.Map as Map
-import Data.Maybe (Maybe(..), isNothing, maybe)
+import Data.Maybe (Maybe(..), fromMaybe, maybe)
 import Data.Nullable (toMaybe)
 import Data.String.CodeUnits as String
 import Data.Tuple (Tuple(..))
@@ -39,9 +41,9 @@ readMessage channel codec = do
   bytes <- channel.receive
   maybe (throwError (error "Malformed cluster sync message")) pure (toMaybe (codec.decode bytes))
 
-type Pair = { here :: Tree, there :: Summary }
-type Roots = { local :: Summary, remote :: Summary, firstLevel :: Wire.Branch }
-data Work = Expand Pair | Transfer Pair
+type Pair = { here :: Tree, there :: Summary, ours :: Known, theirs :: Known }
+-- Resolved ranges can release the branch proofs while awaiting transfer.
+data Work = Expand Pair | Transfer Tree Summary
 
 covers :: Summary -> Summary -> Boolean
 covers parent child
@@ -55,28 +57,29 @@ plan pair@{ here, there } = case Merkle.summary here of
   local
     | local == there -> Nil
     | covers local there || covers there local -> List.singleton (Expand pair)
-    | local.count == 0 || there.count == 0 -> List.singleton (Transfer pair)
+    | local.count == 0 || there.count == 0 -> List.singleton (Transfer here there)
     | local.prefix < there.prefix -> plan left <> plan right
     | local.prefix > there.prefix -> plan right <> plan left
-    | otherwise -> List.singleton $ Transfer case compare (Tuple local.revision local.removed) (Tuple there.revision there.removed) of
-        GT -> left
-        LT -> right
-        EQ -> pair
+    | otherwise -> List.singleton $ case compare (Tuple local.revision local.removed) (Tuple there.revision there.removed) of
+        GT -> Transfer here (Merkle.summary Merkle.empty)
+        LT -> Transfer Merkle.empty there
+        EQ -> Transfer here there
   where
   left = pair { there = Merkle.summary Merkle.empty }
   right = pair { here = Merkle.empty }
 
 -- Compressed paths need not have the same length. Split the ancestor
 -- and pair its children by edge, including the empty edge for a terminal ID.
-descend :: Pair -> Array Summary -> List Work
-descend { here, there } children =
+descend :: Pair -> List Work
+descend pair@{ here, there } =
   let local = Merkle.summary here
       splitLocal = covers local there
       splitRemote = covers there local
+      children = fromMaybe [] (Map.lookup there.prefix pair.theirs)
       parent = if splitLocal then local.prefix else there.prefix
       key = Merkle.edge parent
-      left tree = Tuple (key (Merkle.summary tree).prefix) { here: tree, there: Merkle.summary Merkle.empty }
-      right info = Tuple (key info.prefix) { here: Merkle.empty, there: info }
+      left tree = Tuple (key (Merkle.summary tree).prefix) (pair { here = tree, there = Merkle.summary Merkle.empty })
+      right info = Tuple (key info.prefix) (pair { here = Merkle.empty, there = info })
       ours = if local.count == 0 then Map.empty
         else Map.fromFoldable (map left (if splitLocal then Merkle.children here else [ here ]))
       theirs = if there.count == 0 then Map.empty
@@ -91,82 +94,92 @@ descend { here, there } children =
 window :: List Work -> { items :: List Work, pairs :: Array Pair, rest :: List Work }
 window = take batchSize Nil Nil
   where
-  width { here, there } = max (Merkle.summary here).count there.count
-  cost (Expand pair) = min 66 (width pair)
-  cost (Transfer pair) = width pair
+  width here there = max (Merkle.summary here).count there.count
+  cost (Expand { here, there }) = min 66 (width here there)
+  cost (Transfer here there) = width here there
   take budget items pairs work = case work of
     Cons task tail | cost task <= budget ->
       let next = case task of
             Expand pair -> Cons pair pairs
-            Transfer _ -> pairs
+            Transfer _ _ -> pairs
       in take (budget - cost task) (Cons task items) next tail
     _ -> { items: List.reverse items, pairs: Array.fromFoldable (List.reverse pairs), rest: work }
 
-branch :: Tree -> Wire.Branch
-branch tree = { children: map Merkle.summary (Merkle.children tree) }
+-- Each comparison stops at the first window with undisclosed branches.
+-- The two peers derive the same window with incoming and outgoing swapped.
+type Comparison =
+  { items :: List Work, rest :: List Work
+  , outgoing :: Array Tree, incoming :: Array Summary
+  }
 
--- A comparison stops precisely where the peer's proofs are needed.
--- Once they are verified, the next window can be planned before replying.
-type Group = Array Wire.Branch
-data Step
-  = Done
-  | Records (List Work) (List Work)
-  | Compare { outgoing :: Group, expected :: Int, advance :: Group -> Aff Step }
+data Step = Done | Records (List Work) (List Work) | Compare Comparison
 
-prepare :: Roots -> List Work -> Aff Step
-prepare _ Nil = pure Done
-prepare roots work = do
+needsLocal :: Pair -> Boolean
+needsLocal { here, there, ours } =
+  let local = Merkle.summary here
+  in covers local there && not (Map.member local.prefix ours)
+
+needsRemote :: Pair -> Boolean
+needsRemote { here, there, theirs } =
+  covers there (Merkle.summary here) && not (Map.member there.prefix theirs)
+
+prepare :: List Work -> Step
+prepare Nil = Done
+prepare work =
   let { items, pairs, rest } = window work
-  if Array.null pairs then pure (Records items rest)
-  else do
-    let outgoing = Array.mapMaybe describe pairs
-        expected = Array.length (Array.filter (isNothing <<< known) pairs)
-        advance branches = do
-          unless (Array.length branches == expected) (throwError (error "Unexpected branch count"))
-          case refine items (List.fromFoldable branches) of
-            Nothing -> throwError (error "Invalid Merkle branch")
-            Just next -> prepare roots (next <> rest)
-    if Array.null outgoing && expected == 0 then advance []
-    else pure (Compare { outgoing, expected, advance })
+      outgoing = map _.here (Array.filter needsLocal pairs)
+      incoming = map _.there (Array.filter needsRemote pairs)
+  in if Array.null pairs then Records items rest
+     else if Array.null outgoing && Array.null incoming then prepare (List.concatMap refine items <> rest)
+     else Compare { items, rest, outgoing, incoming }
   where
-  -- Compressed roots can align at different depths. Reuse either header's
-  -- children even if the other peer has already descended several times.
-  describe { here, there }
-    | covers (Merkle.summary here) there && Merkle.summary here /= roots.local = Just (branch here)
-    | otherwise = Nothing
-  known { here, there }
-    | not (covers there (Merkle.summary here)) = Just []
-    | there == roots.remote = Just roots.firstLevel.children
-    | otherwise = Nothing
-  refine Nil Nil = Just Nil
-  refine (Cons (Expand pair) rest) remote = case known pair of
-    Just children -> next children remote
-    Nothing -> case remote of
-      Cons { children } tail | Merkle.verify pair.there children -> next children tail
-      _ -> Nothing
-    where
-    next children tail = (descend pair children <> _) <$> refine rest tail
-  refine (Cons task@(Transfer _) rest) remote = Cons task <$> refine rest remote
-  refine _ _ = Nothing
+  refine (Expand pair) = descend pair
+  refine transfer = List.singleton transfer
 
--- At most one group crosses a window boundary. Both peers know whose
--- group was included from the nonempty next field of the previous frame.
-data Pipeline = Ready | Sent | Received Group
+-- Replace only the proof group that was missing. Other paths (including
+-- a root waiting for its shorter counterpart to descend) keep their proofs.
+disclose :: (Pair -> Pair) -> Comparison -> Step
+disclose update comparison = prepare (map mark comparison.items <> comparison.rest)
+  where
+  mark (Expand pair) = Expand (update pair)
+  mark transfer = transfer
 
-received :: Group -> Pipeline
-received [] = Ready
-received branches = Received branches
+type Packet = { expansion :: Wire.SyncBranches, next :: Step }
 
--- Size the actual encoding. Wide groups that do not fit together
--- restart the normal send order at the next window.
-reply :: Channel -> (Group -> Aff Uint8Array) -> Step -> Aff Pipeline
-reply channel packet next = do
-  let extra = case next of
-        Compare { outgoing } -> outgoing
-        _ -> []
-  bytes <- packet extra
-  if Bytes.length bytes > maxPayload then (packet [] >>= channel.send) $> Ready
-  else channel.send bytes $> (if Array.null extra then Ready else Sent)
+-- Pack the replies to as many already disclosed comparisons as fit. Only
+-- the last group, where we need the peer's answer, can speculate further.
+pack :: Int -> Step -> Aff Packet
+pack capacity = go capacity []
+  where
+  stop branches next = pure { expansion: { branches, speculative: [] }, next }
+  go remaining acc state@(Compare c) | not (Array.null c.outgoing) = do
+    let group = map Expansion.branch c.outgoing
+    bytes <- Expansion.size group
+    if bytes > remaining then stop acc state
+    else do
+      let branches = acc <> group
+          waiting = not (Array.null c.incoming)
+          -- Allow one more byte for the length of a nonempty speculative group.
+          room = if waiting then remaining - bytes - 1 else 0
+      { speculative, known } <- Expansion.expand room c.outgoing group
+      let next = disclose (\p -> if needsLocal p then p { ours = known } else p) c
+      if waiting then pure { expansion: { branches, speculative }, next }
+      else go (remaining - bytes) branches next
+  go _ acc state = stop acc state
+
+consume :: Step -> Wire.SyncBranches -> Aff Step
+consume state { branches, speculative } = go state branches
+  where
+  go (Compare c) pending | not (Array.null c.incoming) = do
+    let { before, after } = Array.splitAt (Array.length c.incoming) pending
+        waiting = not (Array.null c.outgoing)
+        extra = if Array.null after then speculative else []
+    when (waiting && not (Array.null after)) (throwError (error "Premature Merkle branches"))
+    when (not waiting && not (Array.null extra)) (throwError (error "Unexpected speculative branches"))
+    known <- Expansion.verify c.incoming before extra
+    let next = disclose (\p -> if needsRemote p then p { theirs = known } else p) c
+    if Array.null after then pure next else go next after
+  go _ _ = throwError (error "Unexpected Merkle branches")
 
 -- Every resolved window fits one frame in each direction.
 sendRanges :: Channel -> List Tree -> Aff Unit
@@ -209,78 +222,69 @@ receiveRanges channel apply = pump ""
         pump next.previous next.ranges
       _ -> throwError (error "Invalid Merkle membership batch")
 
-walk :: Channel -> Boolean -> (Membership -> Effect Unit) -> Roots -> Pipeline -> Step -> Aff Unit
-walk channel initiator apply roots = step
+walk :: Channel -> Boolean -> (Membership -> Effect Unit) -> Step -> Aff Unit
+walk channel initiator apply = step initiator
   where
-  step Ready Done = pure unit
-  step Ready (Records items rest) = do
+  step _ Done = pure unit
+  step _ (Records items rest) = do
     let send = sendRanges channel (List.mapMaybe outgoing items)
         receive = receiveRanges channel apply (List.mapMaybe incoming items)
     if initiator then send *> receive else receive *> send
-    prepare roots rest >>= step Ready
-  step phase (Compare comparison) = do
-    let current = comparison.outgoing
-        packet next = encode Wire.syncBranchesCodec { current, next }
-        -- Our group was sent first. A reply may start the next comparison.
-        await = if comparison.expected == 0 then comparison.advance [] >>= step Ready
-          else do
-            msg <- readMessage channel Wire.syncBranchesCodec
-            next <- comparison.advance msg.current
-            step (received msg.next) next
-        -- Their group arrived first. Verify it before including any
-        -- children from the next differences in our response.
-        respond branches = do
-          next <- comparison.advance branches
-          state <- if Array.null current then pure Ready else reply channel packet next
-          step state next
-    case phase of
-      Sent -> await
-      Received branches -> respond branches
-      -- After a record batch or a full frame, the initiator goes first
-      -- unless only one side needs to send a group.
-      Ready
-        | Array.null current -> await
-        | comparison.expected == 0 -> respond []
-        | initiator -> (packet [] >>= channel.send) *> await
-        | otherwise -> do
-            msg <- readMessage channel Wire.syncBranchesCodec
-            unless (Array.null msg.next) (throwError (error "Premature Merkle branches"))
-            respond msg.current
-  step _ _ = throwError (error "Unexpected Merkle branches before records or completion")
+    step initiator (prepare rest)
+  -- Alternate when both sides owe proofs. A peer with all the information
+  -- it needs may keep sending, even across a frame boundary.
+  step turn state@(Compare c)
+    | Array.null c.incoming || (turn && not (Array.null c.outgoing)) = do
+        -- Reserve the tag and zero length of the required speculative field.
+        { expansion, next } <- pack (maxPayload - 2) state
+        when (Array.null expansion.branches) (throwError (error "Merkle comparison exceeds frame limit"))
+        encode Wire.syncBranchesCodec expansion >>= channel.send
+        step false next
+    | otherwise = do
+        packet <- readMessage channel Wire.syncBranchesCodec
+        consume state packet >>= step true
 
-  outgoing (Transfer { here }) | (Merkle.summary here).count > 0 = Just here
+  outgoing (Transfer here _) | (Merkle.summary here).count > 0 = Just here
   outgoing _ = Nothing
-  incoming (Transfer { there }) | there.count > 0 = Just there
+  incoming (Transfer _ there) | there.count > 0 = Just there
   incoming _ = Nothing
 
 exchange :: Channel -> Session -> Maybe String -> (Membership -> Effect Unit) -> Aff Unit
 exchange channel { local, current } expected apply = do
-  let advertise tree recipient next = encode Wire.syncHeaderCodec
+  let advertise tree recipient firstLevel expansion = encode Wire.syncHeaderCodec
         { clusterId: local.clusterId, sender: local.nodeId, recipient
-        , root: Merkle.summary tree, firstLevel: branch tree, next
+        , root: Merkle.summary tree, firstLevel, expansion
         }
       receive = do
-        header@{ clusterId, sender, recipient, root, firstLevel } <- readMessage channel Wire.syncHeaderCodec
-        let valid = if root.count > 1 then Merkle.verify root firstLevel.children
-              else Merkle.valid root && Array.null firstLevel.children
+        header@{ clusterId, sender, recipient } <- readMessage channel Wire.syncHeaderCodec
         unless (clusterId == local.clusterId && recipient == local.nodeId && validId sender
-          && sender /= recipient && all (_ == sender) expected && valid) $
+          && sender /= recipient && all (_ == sender) expected) $
           throwError (error "Invalid cluster sync header")
         pure header
-      start tree header initiator = do
-        let roots = { local: Merkle.summary tree, remote: header.root, firstLevel: header.firstLevel }
-        first <- prepare roots (plan { here: tree, there: header.root })
-        phase <- if initiator then pure (received header.next)
-          else reply channel (advertise tree header.sender) first
-        walk channel initiator apply roots phase first
+      start here there ours theirs = prepare (plan { here, there, ours, theirs })
   case expected of
     Just peer -> do
       tree <- liftEffect current
-      advertise tree peer [] >>= channel.send
-      header <- receive
-      start tree header true
+      let first = Expansion.branch tree
+      -- Even the widest first level plus 8 KiB fits in a header.
+      { known, speculative } <- Expansion.expand Wire.speculativeBudget [ tree ] [ first ]
+      advertise tree peer first { branches: [], speculative } >>= channel.send
+      { root, firstLevel, expansion } <- receive
+      theirs <- Expansion.verify [ root ] [ firstLevel ] []
+      let initial = start tree root known theirs
+      next <- if Array.null expansion.branches && Array.null expansion.speculative then pure initial
+        else consume initial expansion
+      walk channel true apply next
     Nothing -> do
-      header <- receive
-      unless (Array.null header.next) (throwError (error "Unexpected branches in initial Merkle header"))
+      { root, firstLevel, expansion, sender } <- receive
+      unless (Array.null expansion.branches) (throwError (error "Unexpected initial Merkle comparison"))
+      theirs <- Expansion.verify [ root ] [ firstLevel ] expansion.speculative
       tree <- liftEffect current
-      start tree header false
+      let first = Expansion.branch tree
+          header = advertise tree sender first
+          ours = Map.singleton (Merkle.summary tree).prefix first.children
+      empty <- header { branches: [], speculative: [] }
+      -- The nested expansion's length can grow from one to three bytes.
+      packet <- pack (maxPayload - Bytes.length empty - 2) (start tree root ours theirs)
+      header packet.expansion >>= channel.send
+      walk channel false apply packet.next

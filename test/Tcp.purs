@@ -61,8 +61,8 @@ verify = do
   let header msg = encode Wire.syncHeaderCodec msg >>= liftEffect <<< Frame.encode <<< Just
       batch changes = encode Wire.syncBatchCodec { changes } >>= liftEffect <<< Frame.encode <<< Just
       level node = { children: map Merkle.summary (Merkle.children node) }
-      expand current next = encode Wire.syncBranchesCodec { current: map level current, next: map level next }
-        >>= liftEffect <<< Frame.encode <<< Just
+      group nodes extra = { branches: map level nodes, speculative: map level extra }
+      expand nodes extra = encode Wire.syncBranchesCodec (group nodes extra) >>= liftEffect <<< Frame.encode <<< Just
       a = { id: "a", host: "", port: 0, revision: 2.0, removed: true }
       b = { id: "b", host, port: 7946, revision: 1.0, removed: false }
       c = b { id = "c" }
@@ -74,14 +74,15 @@ verify = do
       client = Merkle.insert c tree
       describe node =
         { clusterId: "test", sender: "client", recipient: "server"
-        , root: Merkle.summary node, firstLevel: level node, next: []
+        , root: Merkle.summary node, firstLevel: level node, expansion: group [] []
         }
       request = describe client
       root = request.root
       children = request.firstLevel.children
       serverId = { clusterId: request.clusterId, nodeId: request.recipient }
       clientId = { clusterId: request.clusterId, nodeId: request.sender }
-      response node next = header ((describe node) { sender = "server", recipient = "client", next = map level next })
+      response node nodes extra = header ((describe node)
+        { sender = "server", recipient = "client", expansion = group nodes extra })
   start <- header request
   first <- batch [ a ]
   second <- batch [ b ]
@@ -105,7 +106,7 @@ verify = do
           expectBatches expected
         reject frames sendFin expected = do
           node <- liftEffect (Ref.read local)
-          answer <- response node []
+          answer <- response node [] []
           rejectAfter answer frames sendFin expected
         rejectHeader wrong = do
           bad <- header wrong
@@ -136,14 +137,15 @@ verify = do
          , request { firstLevel = { children: [] } }
          , request { firstLevel = { children: Array.drop 1 children } }
          , request { firstLevel = { children: Array.reverse children } }
-         , request { next = [ level tree ] }
+         , request { expansion = group [ tree ] [] }
+         , request { expansion = group [] [ tree ] }
          , request { root = Merkle.summary shared }
          , request { root = Merkle.summary Merkle.empty }
          ] rejectHeader
 
     -- The first two writes split the header length and payload. The final
     -- write also contains two complete batches and the end marker.
-    answer <- response shared []
+    answer <- response shared [] []
     let stream = Bytes.concatAll [ start, first, second, finish ]
     reply <- raw port
       [ Bytes.slice stream 0 1, Bytes.slice stream 1 6, Bytes.slice stream 6 (Bytes.length stream) ] false
@@ -160,7 +162,7 @@ verify = do
     let changed = Merkle.insert moved tree
     liftEffect (Ref.write changed local)
     third <- batch [ c ]
-    changedHeader <- response changed []
+    changedHeader <- response changed [] []
     direct <- raw port [ Bytes.concatAll [ start, third, finish ] ] false
     unless (direct == Bytes.concatAll [ changedHeader, movedBatch, finish ]) $
       throwError (error "Expected a record batch directly after the TCP header")
@@ -174,13 +176,13 @@ verify = do
         nested = Merkle.insert a newB
     liftEffect (Ref.write nested local)
     nestedStart <- header (describe (Merkle.insert a oldB))
-    nestedAnswer <- response nested [ newB ]
+    nestedAnswer <- response nested [ newB ] []
     oldBranch <- expand [ oldB ] []
     newBranch <- expand [ newB ] []
     extra <- expand [ oldB, oldB ] []
-    missingCurrent <- expand [] [ oldB ]
+    missingBranches <- expand [] [ oldB ]
     unsolicited <- expand [ oldB ] [ oldB ]
-    for_ [ newBranch, extra, missingCurrent, unsolicited ] \bad ->
+    for_ [ newBranch, extra, missingBranches, unsolicited ] \bad ->
       rejectAfter nestedAnswer [ nestedStart, bad, finish ] false []
     deep <- raw port [ Bytes.concatAll [ nestedStart, oldBranch, finish ] ] false
     unless (deep == Bytes.concatAll [ nestedAnswer, movedBatch, finish ]) $
@@ -198,14 +200,14 @@ verify = do
 
     liftEffect (Ref.write oldB local)
     wide <- header (describe nested)
-    narrowAnswer <- response oldB []
+    narrowAnswer <- response oldB [] []
     narrower <- raw port [ Bytes.concatAll [ wide, newBranch, both, finish ] ] false
     unless (narrower == Bytes.concatAll [ narrowAnswer, finish ]) $
       throwError (error "Repeated the server's first level after aligning prefixes")
     expectBatches [ Map.insert moved.id moved onlyA ]
 
-    -- The next difference is under B2. The client confirms B and sends
-    -- B2 in the same frame. The server verifies both before replying.
+    -- The next difference is under B2. The server speculates one level
+    -- beyond B so the client can answer both comparisons in one frame.
     let grandchild = b { id = "b21" }
         movedChild = moved { id = "b2" }
         oldB2 = Merkle.insert grandchild (Merkle.insert child Merkle.empty)
@@ -215,17 +217,36 @@ verify = do
         deeper = Merkle.insert a newParent
     liftEffect (Ref.write deeper local)
     deeperStart <- header (describe (Merkle.insert a oldParent))
-    deeperAnswer <- response deeper [ newParent ]
-    forged <- expand [ oldParent ] [ newB2 ]
-    duplicate <- expand [ oldParent ] [ oldB2, oldB2 ]
-    for_ [ forged, duplicate ] \bad ->
+    deeperAnswer <- response deeper [ newParent ] [ newB2 ]
+    incomplete <- expand [ oldParent ] []
+    forged <- expand [ oldParent, newB2 ] []
+    duplicate <- expand [ oldParent, oldB2, oldB2 ] []
+    for_ [ incomplete, forged, duplicate ] \bad ->
       rejectAfter deeperAnswer [ deeperStart, bad, finish ] false []
-    paired <- expand [ oldParent ] [ oldB2 ]
-    lastBranch <- expand [ newB2 ] []
+    paired <- expand [ oldParent, oldB2 ] []
     lastBatch <- batch [ movedChild ]
     pipelined <- raw port [ Bytes.concatAll [ deeperStart, paired, finish ] ] false
-    unless (pipelined == Bytes.concatAll [ deeperAnswer, lastBranch, lastBatch, finish ]) $
-      throwError (error "Unexpected pipelined branch exchange")
+    unless (pipelined == Bytes.concatAll [ deeperAnswer, lastBatch, finish ]) $
+      throwError (error "Expected speculative B2 in the response header")
+    expectBatches []
+
+    -- A speculative level must cover every internal sibling in order,
+    -- even when the receiver can already prune a matching subtree.
+    let other = b { id = "a2" }
+        sibling = Merkle.insert other (Merkle.insert a Merkle.empty)
+        wrongSibling = Merkle.insert (other { port = 7949 }) sibling
+        wideTree parent = Merkle.insert other (Merkle.insert a parent)
+        preview nodes = (describe (wideTree oldParent)) { expansion = group [] nodes }
+    liftEffect (Ref.write (wideTree newParent) local)
+    for_ [ [ sibling ], [ oldParent, sibling ], [ wrongSibling, oldParent ], [ sibling, oldParent, newB2 ]
+         , [ sibling, oldParent, oldB2, oldB2 ] ] (rejectHeader <<< preview)
+    -- Two extra levels in the request let the responder answer both B and
+    -- B2 in its header. The matching A subtree should never be sent back.
+    speculative <- header (preview [ sibling, oldParent, oldB2 ])
+    combined <- response (wideTree newParent) [ newParent, newB2 ] []
+    repaired <- raw port [ Bytes.concatAll [ speculative, finish ] ] false
+    unless (repaired == Bytes.concatAll [ combined, lastBatch, finish ]) $
+      throwError (error "Expected only differing branches from both speculative levels")
     expectBatches []
 
     -- With no shared leaf the two rows form one range. Neither half

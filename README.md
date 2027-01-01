@@ -97,9 +97,10 @@ run config = bracket (Cluster.open config) (liftEffect <<< Cluster.close) \clust
    remains a gossip contact after removal so separated peers can reconcile.
    Remove obsolete seeds from configuration when decommissioning them.
 
-**Upgrade all peers together.** Pipelining changes the TCP handshake and
-branch messages. The UDP heartbeat format, membership storage contract and
-public API are unchanged.
+**Upgrade all peers together.** Adaptive Merkle expansion changes the TCP
+handshake and branch messages. Peers using the previous wire format cannot
+synchronize over TCP. The UDP heartbeat format, membership storage contract
+and public API are unchanged.
 
 ## What happens on a tick
 
@@ -151,17 +152,17 @@ seed addresses and the UDP queue have no effect on the tree.
 1. The initiator captures an immutable view and sends a `SyncHeader` with
    the cluster ID, sender, recipient, Merkle root and ordered summaries of
    its children. Empty trees and single records carry an empty first level.
-   The initiator leaves the required `next` group empty.
-2. The responder verifies those children against the root and compares them
-   with its own immutable view. Its header includes its root and children,
-   plus the next group of branches needed for the differing prefixes.
-   Equal roots skip to the end markers.
-3. Peers walk differing prefixes in ID order. Each `SyncBranches` reply
-   answers the current comparison and can start the next one. The receiver
-   verifies the `current` group against its parents, identifies the next
-   differences and verifies the `next` group against those differences.
-   Peers can compare multiple levels per round trip while skipping the
-   children of matching branches.
+   The initiator can also send complete levels below those children in
+   `expansion.speculative`, in breadth-first order.
+2. The responder checks every supplied branch against its parent, including
+   branches under matching prefixes. Its header includes its own root and
+   first level. Equal roots skip to the end markers.
+3. Peers walk differing prefixes in ID order. Starting in the response
+   header, each `SyncBranches` message bundles the required proofs for as
+   many comparisons as the peer's verified summaries and frame space allow.
+   Where the sender needs the peer's answer to continue, it can also expand
+   complete levels below the last group of required branches. A matching
+   subtree needs no reply.
 4. Peers send missing records and newer versions in `SyncBatch` messages.
    A removal wins an equal revision. If live endpoints differ at the same
    revision, both peers send their version and apply the endpoint tie-break.
@@ -171,11 +172,22 @@ seed addresses and the UDP queue have no effect on the tree.
    Concurrent changes outside the captured views remain eligible for the
    next exchange.
 
-The pipeline carries at most one comparison ahead. If combining two groups
-would exceed the frame limit, the sender leaves `next` empty and the peers
-exchange that group separately. A record batch also ends the pipeline.
-After a batch or a split, the initiator sends first when both sides have
-branches to send.
+Each header or comparison frame has an **8 KiB speculative budget**.
+It covers the encoded `BranchGroup` in `speculative`, including all branch
+and summary fields. The first level and required proofs count only toward
+the 64 KiB frame limit. Expansion stops before the next complete level
+would exceed either limit. A narrow tree can fit several levels, while a
+wide one can use just the required proofs. The receiver rejects oversized,
+partial, out-of-order or invalid expansions before using them.
+
+If a required group would overflow a frame, it goes into a separate frame.
+Peers alternate when both owe proofs. After a record batch, the initiator
+goes first if both sides need to send branches.
+
+For example, changing just `member-09999` among `member-00000` through
+`member-49999` takes seven frames in the test case. Two headers and two
+comparison frames locate the change, followed by one record batch and two
+end markers. Speculation trades extra summary bytes for fewer round trips.
 
 Each frame starts with a four-byte big-endian payload length. Payloads are
 limited to 64 KiB. The complete membership has no byte limit. The sender
