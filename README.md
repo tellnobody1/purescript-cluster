@@ -111,7 +111,7 @@ even when the number of peers divides the sync interval.
   If neither send was queued locally, the previous health hint is preserved.
 - **TCP** starts on the first tick with a peer. Until the first successful
   exchange, each failure schedules another attempt in one to four active ticks,
-  chosen at random. After that, incremental synchronization runs every
+  chosen at random. After that, Merkle synchronization runs every
   30 active ticks to repair lost, displaced or expired deltas.
 
 When both are due, they run concurrently. The node commits each TCP batch
@@ -132,49 +132,45 @@ restart and never changes ownership.
 
 ## TCP synchronization
 
-Each node creates a random generation ID on startup. Restored records start at
-sequence zero. Each winning change from an administrator, UDP or TCP advances
-the local sequence. Only the latest change per ID since startup is indexed.
-Per-member revisions still resolve conflicts independently of this sequence.
+Each node maintains a compressed Merkle tree keyed by member ID. Leaves hash
+the ID, canonical endpoint, revision and removal flag with SHA-256. Branches
+hash the common ID prefix and ordered child summaries. Inserting a winning
+change updates only its path to the root. The same records yield the same
+root in any insertion order, including after a restart. Local reachability,
+seed addresses and the UDP queue have no effect on the tree.
 
-1. The initiator sends a `SyncHeader` and the other node replies with its
-   own header. Each identifies the cluster, sender and recipient and advertises
-   two cursors. The `watermark` gives the generation and sequence of the
-   sender's immutable view at handshake time. The optional `received` cursor
-   identifies the last completed stream from that peer.
-2. The initiator sends zero or more nonempty `SyncBatch` messages in increasing
-   member ID order, including removals. A zero-length frame ends the upload.
-3. The other node then sends its batches and end marker over the same connection.
-   Both sides use the views captured with their headers. Concurrent changes
-   after those watermarks remain eligible for the next exchange.
+1. Each peer captures an immutable view and sends a `SyncHeader` with the
+   cluster ID, sender, recipient and root summary. Equal roots skip straight
+   to the end markers. This also covers changes learned through UDP.
+2. For differing roots, both peers walk the tree in ID order. They exchange
+   `SyncBranches` for differing prefixes, verify the child summaries against
+   their parent and skip matching subtrees. A missing subtree can travel as
+   one unit if it fits a batch. Larger subtrees are split into independently
+   verifiable ranges.
+3. Peers send missing records and newer versions in `SyncBatch` messages.
+   A removal wins an equal revision. If live endpoints differ at the same
+   revision, both peers send their version and apply the endpoint tie-break.
+   The peers group nearby comparisons and transfers to reduce round trips.
+4. Once the walk finishes, the initiator sends a zero-length frame. The
+   responder returns a zero-length frame after processing the exchange.
+   Concurrent changes outside the captured views remain eligible for the
+   next exchange.
 
-With a matching generation, each sender selects only records newer than the
-peer's cursor. It skips changes supplied by that same peer generation over TCP.
-If both nodes learned the same change through UDP or another peer, both can
-send it once. The merge skips redundant writes.
+Each frame starts with a four-byte big-endian payload length. Payloads are
+limited to 64 KiB. The complete membership has no byte limit. The sender
+pauses when the socket's write buffer fills. The receiver checks the ID
+order, counts and hashes of all ranges in a batch before comparing the
+records with the latest local membership. It atomically saves only the
+winning changes, then publishes them and queues them for UDP gossip.
 
-Equal cursors need no scan or record batches. Selecting a delta scans the
-IDs modified since startup. A missing cursor or generation mismatch triggers
-a full transfer in that direction. Cursors live in memory, so the first
-exchange after a restart transfers both tables.
-
-Every frame starts with a four-byte big-endian payload length. Each payload
-is at most 64 KiB. There is no byte limit on the complete membership.
-The sender walks an immutable view one batch at a time and pauses when the
-socket's write buffer fills. The receiver validates a whole batch, compares
-its records with the latest local membership and atomically saves only the
-winning changes. They become visible and eligible for gossip immediately
-after the save. The receiver keeps the last ID to check ordering across
-batches, without accumulating changes for the whole stream.
-
-Each receiver advances its cursor only at the end marker for that direction.
-A disconnect, malformed batch or failed save leaves earlier batches committed
-and the interrupted direction's cursor unchanged. The next exchange retries
-from the previous cursor and skips writes for records already up to date.
+A disconnect, malformed frame or failed save leaves earlier batches committed.
+The next exchange compares the current roots and skips records that already
+match. No per-peer progress needs to be stored or restored.
 
 Each listener admits up to 16 concurrent exchanges. Connections close after
-10 seconds of inactivity or two minutes in total. All peers must use the
-cursor protocol. Upgrade the cluster together.
+10 seconds of inactivity or two minutes in total. The Merkle TCP protocol
+is incompatible with earlier releases. Upgrade all peers together. The UDP
+format and membership storage contract are unchanged.
 
 ## Persistence and conflicts
 
@@ -195,8 +191,8 @@ nodes share a database, key records by `(clusterId, localNodeId, change.id)`.
   any write fails. The library publishes and gossips changes only after
   `save` succeeds. A failed inbound write aborts the exchange.
 
-Startup builds the in-memory membership and contact maps in one pass, without
-buffering a separate array of records.
+Startup builds the membership map, contact map and Merkle tree in one pass,
+without buffering a separate array of records.
 
 Each `Cluster.Change` contains `id`, `host`, `port`, `revision` and `removed`.
 Persist a removal as a record with `removed = true`, an empty host and port

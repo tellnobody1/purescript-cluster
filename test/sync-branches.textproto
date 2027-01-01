@@ -1,0 +1,16 @@
+branches {
+  children {
+    prefix: "a"
+    digest: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    count: 1
+    revision: 1
+    removed: false
+  }
+  children {
+    prefix: "b"
+    digest: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+    count: 1
+    revision: 4294967295
+    removed: true
+  }
+}

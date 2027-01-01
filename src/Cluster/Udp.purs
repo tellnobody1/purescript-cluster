@@ -3,7 +3,7 @@ module Cluster.Udp (Listener, listen, close, probe) where
 import Prelude
 
 import Cluster.Gossip as Gossip
-import Cluster.Membership (Membership, Node, fromChanges, sameHost, uuid, validId)
+import Cluster.Membership (Membership, Node, fromChanges, sameHost, validId)
 import Cluster.Wire (Heartbeat, heartbeatCodec)
 import Control.Parallel (parOneOf)
 import Control.Promise (Promise, toAffE)
@@ -30,6 +30,7 @@ foreign import bindUdp ::
   } -> Effect (Promise Socket)
 foreign import closeSocket :: Socket -> Effect Unit
 foreign import send :: Socket -> Uint8Array -> Int -> String -> Effect Boolean
+foreign import uuid :: Effect String
 
 type Probe = { peer :: Node, nonce :: String, reply :: Signal.AVar Membership }
 type Context =

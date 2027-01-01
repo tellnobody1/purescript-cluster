@@ -12,7 +12,10 @@ export const newSocket = () => new Socket()
 export const connect = socket => host => port => ready => () => { socket.connect(port, host, ready) }
 export const onError = socket => handler => () => { socket.on("error", handler) }
 export const onClose = socket => handler => () => { socket.once("close", handler) }
-export const onData = socket => handler => () => { socket.on("data", handler) }
+export const onReadable = socket => handler => () => { socket.on("readable", handler) }
+export const onEnd = socket => handler => () => { socket.once("end", handler) }
+export const read = socket => size => () => socket.read(size)
+export const buffered = socket => () => socket.readableLength
 export const onDrain = socket => handler => () => { socket.once("drain", handler) }
 export const write = socket => bytes => () => socket.write(bytes)
 export const finish = socket => () => { socket.end() }

@@ -1,5 +1,5 @@
 module Cluster.Membership
-  ( Node, Endpoint, Change, Membership, Update, uuid, validId, validHost, canonicalHost, sameHost, validEndpoint
+  ( Node, Endpoint, Change, Membership, Update, validId, validHost, canonicalHost, sameHost, validEndpoint
   , normalizeChange, insertUnique, fromChanges, merge, change, updateContact, nextPeer
   ) where
 
@@ -15,7 +15,6 @@ import Data.Maybe (Maybe(..), fromMaybe)
 import Data.Number as Number
 import Data.String (Pattern(..), contains)
 import Data.String.CodeUnits as String
-import Effect (Effect)
 
 type Node = { id :: String, host :: String, port :: Int }
 type Endpoint = { host :: String, port :: Int }
@@ -30,7 +29,6 @@ validId s = between 1 96 (String.length s) && all valid (String.toCharArray s)
   valid c = between 'a' 'z' c || between 'A' 'Z' c || between '0' '9' c
     || c == '-' || c == '_' || c == '.'
 
-foreign import uuid :: Effect String
 foreign import family :: String -> Int
 foreign import hostname :: String -> String
 

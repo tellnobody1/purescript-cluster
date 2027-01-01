@@ -1,11 +1,10 @@
 cluster_id: "test"
 sender: "a"
 recipient: "b"
-watermark {
-  generation: "00000000-0000-4000-8000-000000000001"
-  sequence: 4294967296
-}
-received {
-  generation: "00000000-0000-4000-8000-000000000002"
-  sequence: 42
+root {
+  prefix: ""
+  digest: "00000000000000000000000000000000"
+  count: 2
+  revision: 0
+  removed: false
 }

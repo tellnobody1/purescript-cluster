@@ -1,167 +1,212 @@
-module Cluster.Sync
-  ( Identity, Origin, Stamp, Snapshot, Session, Source, Sink, maxPayload
-  , initial, record, session, offer, complete, outgoing, incoming
-  ) where
+module Cluster.Sync (Identity, Session, Channel, maxPayload, exchange) where
 
 import Prelude
 
-import Cluster.Membership (Change, Membership)
-import Cluster.Membership as Membership
+import Cluster.Membership (Membership, normalizeChange, validId)
+import Cluster.Merkle (Summary, Tree)
+import Cluster.Merkle as Merkle
 import Cluster.Wire as Wire
 import Data.Array as Array
 import Data.Foldable (all, foldl)
 import Data.List (List(..))
 import Data.List as List
-import Data.Map (Map)
 import Data.Map as Map
-import Data.Map.Internal (MapIterStep(..), stepAsc, toMapIter)
-import Data.Maybe (Maybe(..))
-import Data.Nullable (toMaybe, toNullable)
+import Data.Maybe (Maybe(..), isJust, maybe)
+import Data.Nullable (toMaybe)
 import Data.String.CodeUnits as String
+import Data.Tuple (Tuple(..))
 import Effect (Effect)
-import Effect.Exception (throw)
-import Effect.Ref (Ref)
-import Effect.Ref as Ref
-import Proto.Message (encode)
+import Effect.Aff (Aff, error, throwError)
+import Effect.Class (liftEffect)
+import Proto.Message (Message, encode)
 import Proto.Uint8Array (Uint8Array)
 
 type Identity = { clusterId :: String, nodeId :: String }
-type Origin = { sender :: String, generation :: String }
-type Stamp = { entry :: Change, sequence :: Number, origin :: Maybe Origin }
-type Snapshot =
-  { table :: Membership
-  , watermark :: Wire.SyncCursor
-  , modified :: Map String Stamp
-  }
-type Session =
-  { local :: Identity
-  , current :: Effect Snapshot
-  , received :: Ref (Map String Wire.SyncCursor)
-  }
-type Source = Effect (Maybe Uint8Array)
-type Sink =
-  { accept :: Uint8Array -> Effect Unit
-  , finish :: Effect Unit
-  }
-
--- Restored rows predate every cursor in this generation. Only IDs that
--- changed since startup need an entry in the local sequence index.
-initial :: String -> Membership -> Snapshot
-initial generation table = { table, watermark: { generation, sequence: 0.0 }, modified: Map.empty }
-
-senderOf :: Wire.SyncHeader -> Origin
-senderOf header = { sender: header.sender, generation: header.watermark.generation }
-
-record :: Maybe Wire.SyncHeader -> Snapshot -> Membership.Update -> Effect Snapshot
-record source old { table, changes } = do
-  let origin = map senderOf source
-      stamp acc entry =
-        let sequence = acc.sequence + 1.0
-        in { sequence, modified: Map.insert entry.id { entry, sequence, origin } acc.modified }
-      { sequence, modified } = foldl stamp
-        { sequence: old.watermark.sequence, modified: old.modified } changes
-  -- Never reuse a sequence if the next integer cannot be encoded exactly.
-  if sequence > 9007199254740991.0 then flip initial table <$> Membership.uuid
-  else pure { table, watermark: old.watermark { sequence = sequence }, modified }
-
-session :: Identity -> Effect Snapshot -> Effect Session
-session local current = do
-  received <- Ref.new Map.empty
-  pure { local, current, received }
-
-offer :: Session -> String -> Effect { header :: Wire.SyncHeader, snapshot :: Snapshot }
-offer context recipient = do
-  snapshot <- context.current
-  received <- toNullable <<< Map.lookup recipient <$> Ref.read context.received
-  let header =
-        { clusterId: context.local.clusterId, sender: context.local.nodeId, recipient
-        , watermark: snapshot.watermark, received
-        }
-  pure { header, snapshot }
-
--- A slower connection cannot rewind a completed cursor or overwrite
--- another generation learned since this handshake.
-complete :: Session -> Wire.SyncHeader -> Wire.SyncHeader -> Effect Unit
-complete context sent peer = Ref.modify_ (Map.alter advance peer.sender) context.received
-  where
-  advance current = case current of
-    Just known | known.generation == peer.watermark.generation ->
-      if known.sequence >= peer.watermark.sequence then current else Just peer.watermark
-    _ | current == toMaybe sent.received -> Just peer.watermark
-    _ -> current
+type Session = { local :: Identity, current :: Effect Tree }
+type Channel = { send :: Uint8Array -> Aff Unit, receive :: Aff Uint8Array }
 
 maxPayload :: Int
 maxPayload = 64 * 1024
 
--- Including tags and lengths, a change costs at most 98 bytes for the ID,
--- 47 for the IP, 4 for port, 6 for revision, 2 for removal and 3 for nesting.
+-- A maximal encoded change takes at most 160 bytes. A branch contains
+-- at most 66 summaries, each under 160 bytes including its wrapper.
 batchSize :: Int
 batchSize = maxPayload / 160
 
--- A matching cursor can skip restored rows and any new records that
--- this exact peer generation supplied. Other peers still need them.
-outgoing :: Snapshot -> Wire.SyncHeader -> Effect Source
-outgoing snapshot peer = case toMaybe peer.received of
-  Just cursor | cursor == snapshot.watermark -> pure (pure Nothing)
-  Just cursor
-    | cursor.generation == snapshot.watermark.generation
-    , cursor.sequence < snapshot.watermark.sequence ->
-        let origin = Just (senderOf peer)
-            select stamp
-              | stamp.sequence > cursor.sequence && stamp.origin /= origin = Just stamp.entry
-              | otherwise = Nothing
-        in batches snapshot.modified select
-  _ -> batches snapshot.table Just
+readMessage :: forall a. Channel -> Message a -> Aff a
+readMessage channel codec = do
+  bytes <- channel.receive
+  maybe (throwError (error "Malformed cluster sync message")) pure (toMaybe (codec.decode bytes))
 
--- Keep an iterator into the immutable table and build one batch per pull.
-batches :: forall a. Map String a -> (a -> Maybe Change) -> Effect Source
-batches table select = do
-  cursor <- Ref.new (toMapIter table)
-  let collect remaining iter entries
-        | remaining == 0 = { iter, entries }
-        | otherwise = case stepAsc iter of
-            IterDone -> { iter, entries }
-            IterNext _ value next -> case select value of
-              Nothing -> collect remaining next entries
-              Just entry -> collect (remaining - 1) next (Cons entry entries)
-  pure do
-    start <- Ref.read cursor
-    let batch = collect batchSize start Nil
-    Ref.write batch.iter cursor
-    case batch.entries of
-      Nil -> pure Nothing
-      entries -> Just <$> encode Wire.syncBatchCodec { changes: Array.fromFoldable (List.reverse entries) }
+type Pair = { here :: Tree, there :: Summary }
+data Work = Expand Pair | Transfer Pair
 
--- Validate the whole frame before handing it to storage. Strict ordering
--- across frames requires retaining only the last ID, even for stale rows.
-incoming :: Identity -> Maybe String -> (Wire.SyncHeader -> Effect (Effect Unit))
-  -> (Wire.SyncHeader -> Membership -> Effect Unit) -> Effect Sink
-incoming local expected begin applyBatch = do
-  cursor <- Ref.new Nothing
-  let
-    valid mark = String.length mark.generation == 36 && Membership.validId mark.generation
-      && mark.sequence >= 0.0
-    insert batch raw = do
-      entry <- Membership.normalizeChange raw
-      if entry.id <= batch.previous then Nothing
-      else Just { previous: entry.id, table: Map.insert entry.id entry batch.table }
-    accept bytes = Ref.read cursor >>= case _ of
-      Nothing -> case toMaybe (Wire.syncHeaderCodec.decode bytes) of
-        Just header@{ clusterId, sender, recipient }
-          | clusterId == local.clusterId && recipient == local.nodeId
-          , Membership.validId sender && sender /= recipient && all (_ == sender) expected
-          , valid header.watermark && all valid (toMaybe header.received) -> do
-              onEnd <- begin header
-              Ref.write (Just { header, previous: "", onEnd }) cursor
-        _ -> throw "Invalid cluster sync header"
-      Just state -> case toMaybe (Wire.syncBatchCodec.decode bytes) of
-        Just { changes }
-          | not (Array.null changes)
-          , Just batch <- Array.foldRecM insert { previous: state.previous, table: Map.empty } changes -> do
-              applyBatch state.header batch.table
-              Ref.write (Just (state { previous = batch.previous })) cursor
-        _ -> throw "Invalid cluster sync batch"
-    finish = Ref.read cursor >>= case _ of
-      Nothing -> throw "Missing cluster sync header"
-      Just state -> state.onEnd
-  pure { accept, finish }
+covers :: Summary -> Summary -> Boolean
+covers parent child
+  | child.count == 0 = parent.count > batchSize
+  | otherwise = parent.count > 1 && String.take (String.length parent.prefix) child.prefix == parent.prefix
+
+-- Both sides derive the same work from the two summaries. Split even a
+-- completely missing subtree until its digest can be checked in one batch.
+plan :: Pair -> List Work
+plan pair@{ here, there } = case Merkle.summary here of
+  local
+    | local == there -> Nil
+    | covers local there || covers there local -> List.singleton (Expand pair)
+    | local.count == 0 || there.count == 0 -> List.singleton (Transfer pair)
+    | local.prefix < there.prefix -> plan left <> plan right
+    | local.prefix > there.prefix -> plan right <> plan left
+    | otherwise -> List.singleton $ Transfer case compare (Tuple local.revision local.removed) (Tuple there.revision there.removed) of
+        GT -> left
+        LT -> right
+        EQ -> pair
+  where
+  left = pair { there = Merkle.summary Merkle.empty }
+  right = pair { here = Merkle.empty }
+
+-- Compressed paths need not have the same length. Split the ancestor
+-- and pair its children by edge, including the empty edge for a terminal ID.
+descend :: Pair -> Wire.Branch -> Maybe (List Work)
+descend { here, there } { children } = do
+  let local = Merkle.summary here
+      splitLocal = covers local there
+      splitRemote = covers there local
+      valid = if splitRemote then Merkle.verify there children else Array.null children
+      parent = if splitLocal then local.prefix else there.prefix
+      key = Merkle.edge parent
+      left tree = Tuple (key (Merkle.summary tree).prefix) { here: tree, there: Merkle.summary Merkle.empty }
+      right info = Tuple (key info.prefix) { here: Merkle.empty, there: info }
+  if valid then
+    let ours = if local.count == 0 then Map.empty
+          else Map.fromFoldable (map left (if splitLocal then Merkle.children here else [ here ]))
+        theirs = if there.count == 0 then Map.empty
+          else Map.fromFoldable (map right (if splitRemote then children else [ there ]))
+        aligned = Map.unionWith (\a b -> a { there = b.there }) ours theirs
+    in Just (List.concatMap plan (List.fromFoldable aligned))
+  else Nothing
+
+-- Resolve nearby branches together, even when a few leaves separate
+-- them. A branch has at most one child per ID character plus the terminal
+-- edge, and each child accounts for at least one record. Budget for the
+-- larger direction so peers choose identical windows without negotiation.
+window :: List Work -> { items :: List Work, pairs :: Array Pair, rest :: List Work }
+window = take batchSize Nil Nil
+  where
+  width { here, there } = max (Merkle.summary here).count there.count
+  cost (Expand pair) = min 66 (width pair)
+  cost (Transfer pair) = width pair
+  take budget items pairs work = case work of
+    Cons task tail | cost task <= budget ->
+      let next = case task of
+            Expand pair -> Cons pair pairs
+            Transfer _ -> pairs
+      in take (budget - cost task) (Cons task items) next tail
+    _ -> { items: List.reverse items, pairs: Array.fromFoldable (List.reverse pairs), rest: work }
+
+expand :: Channel -> Boolean -> List Work -> Array Pair -> Aff (List Work)
+expand channel initiator items pairs = do
+  let describe { here, there } =
+        { children: if covers (Merkle.summary here) there then map Merkle.summary (Merkle.children here) else [] }
+      local = map describe pairs
+      send = unless (all (Array.null <<< _.children) local) $
+        encode Wire.syncBranchesCodec { branches: local } >>= channel.send
+      needsRemote { here, there } = covers there (Merkle.summary here)
+      -- Replace each expansion in place to preserve ascending ID order.
+      refine Nil Nil = Just Nil
+      refine (Cons (Expand pair) rest) (Cons branch tail) = (<>) <$> descend pair branch <*> refine rest tail
+      refine (Cons task@(Transfer _) rest) remote = Cons task <$> refine rest remote
+      refine _ _ = Nothing
+  when initiator send
+  { branches } <- if all (not <<< needsRemote) pairs
+    then pure { branches: map (const { children: [] }) pairs }
+    else readMessage channel Wire.syncBranchesCodec
+  unless (Array.length pairs == Array.length branches) (throwError (error "Unexpected branch count"))
+  case refine items (List.fromFoldable branches) of
+    Nothing -> throwError (error "Invalid Merkle branch")
+    Just next -> do
+      unless initiator send
+      pure next
+
+-- Every resolved window fits one frame in each direction.
+sendRanges :: Channel -> List Tree -> Aff Unit
+sendRanges _ Nil = pure unit
+sendRanges channel trees = do
+  let changes = Array.fromFoldable (List.reverse (foldl flatten Nil trees))
+  encode Wire.syncBatchCodec { changes } >>= channel.send
+  where
+  flatten acc tree = case Merkle.entry tree of
+    Just entry -> Cons entry acc
+    Nothing -> foldl flatten acc (Merkle.children tree)
+
+-- Check the announced ranges while streaming, retaining only the right
+-- edge of the current subtree. Never publish part of a malformed frame.
+receiveRanges :: Channel -> (Membership -> Effect Unit) -> List Summary -> Aff Unit
+receiveRanges channel apply = pump ""
+  where
+  insert state raw = do
+    entry <- normalizeChange raw
+    case state.ranges of
+      Cons head tail
+        | entry.id > state.previous
+        , String.take (String.length head.prefix) entry.id == head.prefix ->
+            let builder = Merkle.appendEntry state.builder entry
+                seen = state.seen + 1
+                table = Map.insert entry.id entry state.table
+            in if seen < head.count then Just (state { previous = entry.id, seen = seen, builder = builder, table = table })
+               else if Merkle.finish builder == head then
+                 Just { ranges: tail, seen: 0, builder: Merkle.start, previous: entry.id, table }
+               else Nothing
+      _ -> Nothing
+  pump _ Nil = pure unit
+  pump previous ranges = do
+    { changes } <- readMessage channel Wire.syncBatchCodec
+    unless (between 1 batchSize (Array.length changes)) (throwError (error "Invalid sync batch size"))
+    let start = { ranges, seen: 0, builder: Merkle.start, previous, table: Map.empty }
+    case Array.foldRecM insert start changes of
+      Just next | next.seen == 0 -> do
+        liftEffect (apply next.table)
+        pump next.previous next.ranges
+      _ -> throwError (error "Invalid Merkle membership batch")
+
+walk :: Channel -> Boolean -> (Membership -> Effect Unit) -> List Work -> Aff Unit
+walk channel initiator apply = step
+  where
+  step Nil = pure unit
+  step work = do
+    let { items, pairs, rest } = window work
+    if Array.null pairs then do
+      let send = sendRanges channel (List.mapMaybe outgoing items)
+          receive = receiveRanges channel apply (List.mapMaybe incoming items)
+      if initiator then send *> receive else receive *> send
+      step rest
+    else do
+      refined <- expand channel initiator items pairs
+      step (refined <> rest)
+  outgoing (Transfer { here }) | (Merkle.summary here).count > 0 = Just here
+  outgoing _ = Nothing
+  incoming (Transfer { there }) | there.count > 0 = Just there
+  incoming _ = Nothing
+
+exchange :: Channel -> Session -> Maybe String -> (Membership -> Effect Unit) -> Aff Unit
+exchange channel { local, current } expected apply = do
+  let advertise recipient = do
+        tree <- liftEffect current
+        encode Wire.syncHeaderCodec
+          { clusterId: local.clusterId, sender: local.nodeId, recipient, root: Merkle.summary tree } >>= channel.send
+        pure tree
+      receive = do
+        { clusterId, sender, recipient, root } <- readMessage channel Wire.syncHeaderCodec
+        unless (clusterId == local.clusterId && recipient == local.nodeId && validId sender
+          && sender /= recipient && all (_ == sender) expected && Merkle.valid root) $
+          throwError (error "Invalid cluster sync header")
+        pure { sender, root }
+  pair <- case expected of
+    Just peer -> do
+      here <- advertise peer
+      { root } <- receive
+      pure { here, there: root }
+    Nothing -> do
+      { sender, root } <- receive
+      here <- advertise sender
+      pure { here, there: root }
+  walk channel (isJust expected) apply (plan pair)
