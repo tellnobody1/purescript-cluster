@@ -4,19 +4,20 @@ import Prelude
 
 import Cluster (Cluster, Node, Reachability(..))
 import Cluster as Cluster
+import Cluster.Sync as Sync
 import Cluster.Tcp as Tcp
 import Cluster.Wire as Wire
 import Control.Promise (Promise, toAffE)
 import Data.Array as Array
-import Data.Either (isLeft)
-import Data.Foldable (all, any, fold, for_)
+import Data.Either (either, isLeft)
+import Data.Foldable (all, any, fold, foldl, for_)
 import Data.Map as Map
 import Data.Maybe (Maybe(..))
 import Data.Nullable (toMaybe)
 import Effect (Effect, foreachE)
 import Effect.Aff (Aff, attempt, bracket, error, throwError)
 import Effect.Class (liftEffect)
-import Effect.Exception (throw)
+import Effect.Exception (message, throw)
 import Effect.Ref as Ref
 import Effect.Uncurried (EffectFn4, mkEffectFn4)
 import Proto.Message (encode)
@@ -44,6 +45,12 @@ active node = { id: node.id, host: node.host, port: node.port, revision: 1.0, re
 
 removed :: String -> Cluster.Change
 removed id = { id, host: "", port: 0, removed: true, revision: 2.0 }
+
+-- Five-digit suffixes keep the IDs in order and at the 96-byte limit.
+tombstones :: Int -> Int -> Array Cluster.Change
+tombstones lo hi =
+  let prefix = fold (Array.replicate 91 "b")
+  in map (removed <<< append prefix <<< show) (Array.range lo hi)
 
 withRestored :: Cluster.Config -> Array Cluster.Change -> (Peer -> Aff Unit) -> Aff Unit
 withRestored opts changes = withPeer (opts { storage = opts.storage { load = foreachE changes } })
@@ -150,34 +157,68 @@ restoredContacts = withPeer (config "a" []) \a ->
       Cluster.gossip b.cluster
       expectHealth b "a" Reachable
 
--- B's ACK contains its rejoin, while only its full state contains C's removal.
--- Both replies must count, regardless of which transport finishes first.
+-- B's rejoin in the first TCP batch must not invalidate the matching UDP
+-- reply or C's removal in a later batch. Equal records need no writes.
 concurrentRejoin :: Aff Unit
-concurrentRejoin = withRestored (config "b" []) [ removed "b", removed "c" ] \b -> do
-  liftEffect $ Cluster.join b.cluster b.node
-  saved <- liftEffect $ store [ active b.node, active { id: "c", host, port: 7946 }, removed "d" ]
-  withPeer ((config "a" []) { storage = saved.storage }) \a -> do
-    Cluster.gossip a.cluster
-    expectIds a [ "b" ]
-    expectHealth a "b" Reachable
-    writes <- liftEffect saved.writes
-    check (writes == [ [ (active b.node) { revision = 3.0 }, removed "c" ] ])
-      "Expected one batch containing only the two winning records"
+concurrentRejoin = do
+  let shared = tombstones 10000 10699
+  withRestored (config "b" []) ([ removed "b", removed "c" ] <> shared) \b -> do
+    liftEffect $ Cluster.join b.cluster b.node
+    let local = [ active b.node, active { id: "c", host, port: 7946 }, removed "d" ]
+    saved <- liftEffect $ store (local <> shared)
+    withPeer ((config "a" []) { storage = saved.storage }) \a -> do
+      Cluster.gossip a.cluster
+      expectIds a [ "b" ]
+      expectHealth a "b" Reachable
+      writes <- liftEffect saved.writes
+      check (writes == [ [ (active b.node) { revision = 3.0 } ], [ removed "c" ] ])
+        "Expected each winning record in its own TCP batch"
 
--- The server must not publish or acknowledge a batch that failed to persist.
+-- A failed final batch leaves earlier batches visible and durable. A replay
+-- writes only what was missing, without publishing the failed removal early.
 failedSave :: Aff Unit
 failedSave = do
-  attempted <- liftEffect (Ref.new [])
-  let old = active { id: "c", host, port: 7946 }
-      save rows = Ref.write rows attempted *> throw "disk full"
-      storage = { load: \emit -> emit old, save }
-  withPeer ((config "a" []) { storage = storage }) \a -> do
-    let changes = Map.insert "d" (removed "d") (Map.singleton "c" (removed "c"))
-    result <- attempt (Tcp.request a.node { clusterId: "test", nodeId: "b" } changes)
-    rows <- liftEffect (Ref.read attempted)
-    check (rows == [ removed "c", removed "d" ]) "Missing write attempt for incoming batch"
+  saved <- liftEffect $ store [ active { id: "c", host, port: 7946 } ]
+  failed <- liftEffect (Ref.new [])
+  let changes = [ active { id: "a", host, port: 7947 } ] <> tombstones 10000 10699 <> [ removed "c", removed "d" ]
+      table = foldl (\acc row -> Map.insert row.id row acc) Map.empty changes
+      save rows = do
+        previous <- Ref.read failed
+        if Array.null previous && any (\row -> row.id == "d") rows
+          then Ref.write rows failed *> throw "disk full"
+          else saved.storage.save rows
+  withPeer ((config "a" []) { storage = saved.storage { save = save } }) \a -> do
+    let request = Tcp.request a.node { clusterId: "test", nodeId: "b" } table (const (pure unit))
+    result <- attempt request
     check (isLeft result) "Acknowledged a failed membership write"
-    expectIds a [ "c" ]
+    expectIds a [ "a", "c" ]
+    committed <- liftEffect saved.writes
+    missing <- liftEffect (Ref.read failed)
+    check (not (Array.null committed) && Array.concat committed <> missing == changes)
+      "Failed save lost earlier commits or published the failed batch"
+    request
+    expectIds a [ "a" ]
+    retried <- liftEffect saved.writes
+    check (retried == Array.snoc committed missing) "Replay rewrote previously saved records"
+
+-- Failing to save a response must surface locally. Trying the alternate
+-- seed would upload A's records there and hide the storage failure.
+failedResponse :: Aff Unit
+failedResponse = withPeer (config "b" []) \seed -> do
+  let live id = active { id, host, port: 7946 }
+      records = [ live "a" ] <> tombstones 10000 10699 <> [ live "z" ]
+  withRestored (config "b" []) records \b -> do
+    saved <- liftEffect $ store [ active b.node ]
+    let save rows = do
+          when (any (\row -> row.id == "z") rows) (throw "disk full")
+          saved.storage.save rows
+    withPeer ((config "a" [ seed.node ]) { storage = saved.storage { save = save } }) \a -> do
+      result <- attempt (Cluster.gossip a.cluster)
+      check (either (\err -> message err == "disk full") (const false) result) "Lost a local save error"
+      expectIds a [ "a", "b" ]
+      expectIds seed []
+      writes <- liftEffect saved.writes
+      check (Array.length writes == 1) "Expected only the first response batch to persist"
 
 -- A restored seed sends empty ACKs. B must choose its successor C for both
 -- transports and carry the successful probe through initial discovery.
@@ -245,7 +286,7 @@ tcpOnly :: Aff Unit
 tcpOnly = withPeer (config "a" []) \a -> do
   let identityB = { clusterId: "test", nodeId: "b" }
       table = Map.singleton "c" (active { id: "c", host, port: 7946 })
-      start = Tcp.listen host 0 identityB (pure table) (pure <<< Map.union table)
+      start = Tcp.listen host 0 identityB (pure table) (const (pure unit))
   bracket start (liftEffect <<< Tcp.close) \server -> do
     port <- liftEffect $ Tcp.port server
     liftEffect $ Cluster.join a.cluster { id: "b", host, port }
@@ -253,17 +294,32 @@ tcpOnly = withPeer (config "a" []) \a -> do
     expectIds a [ "b", "c" ]
     expectHealth a "b" Unreachable
 
--- A sends more than 4 MiB of tombstones. B's live record sorts last in
--- the return stream, so A cannot learn it from an incomplete response.
+-- Replace B at the same address while the request is in flight. The old
+-- connection can still reply, but its new record must never reach storage.
+staleResponse :: Aff Unit
+staleResponse = withPeer (config "a" []) \a -> do
+  let identityB = { clusterId: "test", nodeId: "b" }
+      table = Map.singleton "c" (active { id: "c", host, port: 7946 })
+      replace incoming = for_ (Map.lookup "b" incoming) \b -> do
+        Cluster.remove a.cluster b.id
+        Cluster.join a.cluster { id: b.id, host: b.host, port: b.port }
+  bracket (Tcp.listen host 0 identityB (pure table) replace) (liftEffect <<< Tcp.close) \server -> do
+    port <- liftEffect (Tcp.port server)
+    liftEffect $ Cluster.join a.cluster { id: "b", host, port }
+    Cluster.gossip a.cluster
+    expectIds a [ "b" ]
+    expectHealth a "b" Unknown
+
+-- A sends more than 4 MiB of tombstones. B has several additional batches
+-- to return, ending with a live record. Both peers persist only the gaps.
 largeSync :: Aff Unit
 largeSync = do
-  let prefix = fold (Array.replicate 91 "x")
-      changes = map (removed <<< append prefix <<< show) (Array.range 10000 48999)
-      last = active { id: "z", host, port: 7946 }
+  let changes = tombstones 10000 48999
+      extra = tombstones 49000 49999 <> [ active { id: "z", host, port: 7946 } ]
   -- Every tombstone has the same encoded length.
   sample <- encode Wire.syncBatchCodec { changes: Array.take 1 changes }
   check (Bytes.length sample * Array.length changes > 4 * 1024 * 1024) "Expected over 4 MiB of records"
-  receiver <- liftEffect (store [ last ])
+  receiver <- liftEffect (store extra)
   sender <- liftEffect (store changes)
   let optsA seed = (config "a" [ seed ]) { storage = sender.storage }
       optsB = (config "b" []) { storage = receiver.storage }
@@ -275,14 +331,16 @@ largeSync = do
     withPeer (optsA b.node) \restarted -> do
       expectIds restarted [ "z" ]
       Cluster.gossip restarted.cluster
-  sent <- liftEffect sender.writes
-  received <- liftEffect receiver.writes
-  check (sent == [ [ last ] ]) "The sender rewrote unchanged tombstones"
-  check (received == [ changes ]) "Expected one batch of missing tombstones"
-  for_ [ receiver, sender ] \side -> do
+  for_ [ { side: receiver, expected: changes }, { side: sender, expected: extra } ] \{ side, expected } -> do
+    writes <- liftEffect side.writes
+    check (Array.length writes > 1 && Array.concat writes == expected)
+      "Expected multiple batches of missing records with no duplicate writes"
+    for_ writes \batch -> do
+      bytes <- encode Wire.syncBatchCodec { changes: batch }
+      check (not (Array.null batch) && Bytes.length bytes <= Sync.maxPayload) "Invalid persistence batch size"
     rows <- liftEffect side.rows
     let present entry = Map.lookup entry.id rows == Just entry
-    check (Map.size rows == Array.length changes + 1 && present last && all present changes)
+    check (Map.size rows == Array.length changes + Array.length extra && all present extra && all present changes)
       "Missing records after sync and restart"
 
 mutualRemoval :: Aff Unit
@@ -306,8 +364,10 @@ verify = do
   restoredContacts
   concurrentRejoin
   failedSave
+  failedResponse
   bootstrap
   udpOnly
   tcpOnly
+  staleResponse
   mutualRemoval
   largeSync

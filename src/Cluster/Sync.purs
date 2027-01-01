@@ -23,7 +23,7 @@ type Identity = { clusterId :: String, nodeId :: String }
 type Source = Effect (Maybe Uint8Array)
 type Sink =
   { accept :: Uint8Array -> Effect Unit
-  , finish :: Effect { sender :: String, changes :: Membership }
+  , finish :: Effect String
   }
 
 maxPayload :: Int
@@ -54,33 +54,31 @@ outgoing header table = do
         Nil -> pure Nothing
         entries -> Just <$> encode Wire.syncBatchCodec { changes: Array.fromFoldable (List.reverse entries) }
 
--- Strict ordering catches duplicates even when a losing change was skipped.
--- Only the end marker exposes the staged changes for a single atomic merge.
-incoming :: Identity -> Maybe String -> Membership -> Effect Sink
-incoming local expected baseline = do
-  pending <- Ref.new Nothing
+-- Validate the whole frame before handing it to storage. Strict ordering
+-- across frames requires retaining only the last ID, even for stale rows.
+incoming :: Identity -> Maybe String -> (Membership -> Effect Unit) -> Effect Sink
+incoming local expected applyBatch = do
+  cursor <- Ref.new Nothing
   let
-    stage state raw = do
+    insert batch raw = do
       entry <- Membership.normalizeChange raw
-      if entry.id <= state.previous then Nothing
-      else
-        let changes = if Membership.wins baseline entry
-              then Map.insert entry.id entry state.changes
-              else state.changes
-        in Just (state { previous = entry.id, changes = changes })
-    accept bytes = Ref.read pending >>= case _ of
+      if entry.id <= batch.previous then Nothing
+      else Just { previous: entry.id, table: Map.insert entry.id entry batch.table }
+    accept bytes = Ref.read cursor >>= case _ of
       Nothing -> case toMaybe (Wire.syncHeaderCodec.decode bytes) of
         Just { clusterId, sender, recipient }
           | clusterId == local.clusterId && recipient == local.nodeId
           , Membership.validId sender && sender /= recipient && all (_ == sender) expected ->
-              Ref.write (Just { sender, previous: "", changes: Map.empty }) pending
+              Ref.write (Just { sender, previous: "" }) cursor
         _ -> throw "Invalid cluster sync header"
-      Just state -> case toMaybe (Wire.syncBatchCodec.decode bytes) of
+      Just { sender, previous } -> case toMaybe (Wire.syncBatchCodec.decode bytes) of
         Just { changes }
           | not (Array.null changes)
-          , Just next <- Array.foldRecM stage state changes -> Ref.write (Just next) pending
+          , Just batch <- Array.foldRecM insert { previous, table: Map.empty } changes -> do
+              applyBatch batch.table
+              Ref.write (Just { sender, previous: batch.previous }) cursor
         _ -> throw "Invalid cluster sync batch"
-    finish = Ref.read pending >>= case _ of
+    finish = Ref.read cursor >>= case _ of
       Nothing -> throw "Missing cluster sync header"
-      Just { sender, changes } -> pure { sender, changes }
+      Just { sender } -> pure sender
   pure { accept, finish }

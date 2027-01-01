@@ -79,10 +79,10 @@ close (Listener l) = do
   stop l.server
   Ref.read l.active >>= traverse_ destroy
 
--- Capture the comparison baseline once. The caller merges staged winners
--- into the current membership only after a complete, validated request.
-listen :: String -> Int -> Sync.Identity -> Effect Membership -> (Membership -> Effect Membership) -> Aff Listener
-listen host number local current commit = makeAff \done -> do
+-- A failed batch closes the connection. Only a complete request gets a
+-- response, taken from the latest membership after all its batches.
+listen :: String -> Int -> Sync.Identity -> Effect Membership -> (Membership -> Effect Unit) -> Aff Listener
+listen host number local current applyBatch = makeAff \done -> do
   active <- Ref.new Map.empty
   serial <- Ref.new 0
   let accept socket = do
@@ -94,12 +94,14 @@ listen host number local current commit = makeAff \done -> do
           key <- Ref.modify (_ + 1) serial
           Ref.modify_ (Map.insert key socket) active
           watch socket (destroy socket) (Ref.modify_ (Map.delete key) active)
-          sink <- current >>= Sync.incoming local Nothing
+          sink <- Sync.incoming local Nothing applyBatch
           receive <- Frame.reader sink.accept do
-            { sender, changes } <- sink.finish
-            table <- commit changes
+            sender <- sink.finish
+            table <- current
             send socket local sender table (finish socket)
-          onData socket (mkEffectFn1 (catchException abort <<< receive))
+          onData socket $ mkEffectFn1 \chunk -> catchException abort do
+            closed <- destroyed socket
+            unless closed (receive chunk)
   server <- newServer (mkEffectFn1 accept)
   let listener = Listener { server, active }
       failed = done <<< Left
@@ -109,19 +111,21 @@ listen host number local current commit = makeAff \done -> do
 
 -- Allocate the client before connect so cancellation covers dialing, all
 -- writes (including a suspended drain) and the response.
-request :: Node -> Sync.Identity -> Membership -> Aff Membership
-request peer local table =
+request :: Node -> Sync.Identity -> Membership -> (Membership -> Effect Unit) -> Aff Unit
+request peer local table applyBatch =
   bracket (liftEffect newSocket) (liftEffect <<< destroy) \socket -> makeAff \done -> do
     sent <- Ref.new false
-    sink <- Sync.incoming local (Just peer.id) table
-    let failed = done <<< Left
+    sink <- Sync.incoming local (Just peer.id) applyBatch
+    let failed err = destroy socket *> done (Left err)
         start = send socket local peer.id table (Ref.write true sent)
-    receive <- Frame.reader sink.accept (sink.finish >>= done <<< Right <<< _.changes)
+    receive <- Frame.reader sink.accept (sink.finish *> done (Right unit))
     onError socket (mkEffectFn1 failed)
     watch socket (failed (error "Cluster sync timed out")) (failed (error "Incomplete cluster response"))
     onData socket $ mkEffectFn1 \chunk -> catchException failed do
-      ready <- Ref.read sent
-      unless ready (throw "Unexpected response during cluster upload")
-      receive chunk
+      closed <- destroyed socket
+      unless closed do
+        ready <- Ref.read sent
+        unless ready (throw "Unexpected response during cluster upload")
+        receive chunk
     catchException failed (connect socket peer.host peer.port (catchException failed start))
     pure (effectCanceler (destroy socket))

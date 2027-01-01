@@ -63,52 +63,59 @@ verify = do
       batch changes = encode Wire.syncBatchCodec { changes } >>= liftEffect <<< Frame.encode <<< Just
       a = { id: "a", host: "", port: 0, revision: 2.0, removed: true }
       b = { id: "b", host, port: 7946, revision: 1.0, removed: false }
-      initial = Map.singleton b.id b
+      onlyA = Map.singleton a.id a
+      onlyB = Map.singleton b.id b
+      complete = Map.union onlyA onlyB
   start <- header request
   answer <- header (request { sender = "server", recipient = "client" })
   first <- batch [ a ]
   second <- batch [ b ]
   both <- batch [ a, b ]
   finish <- liftEffect (Frame.encode Nothing)
+  table <- liftEffect (Ref.new Map.empty)
   calls <- liftEffect (Ref.new [])
   let handle incoming = do
         Ref.modify_ (_ <> [ incoming ]) calls
-        pure (Map.union incoming initial)
-  bracket (Tcp.listen host 0 serverId (pure initial) handle) (liftEffect <<< Tcp.close) \server -> do
+        Ref.modify_ (Map.union incoming) table
+      expectBatches expected = do
+        accepted <- liftEffect (Ref.read calls)
+        unless (accepted == expected) $ throwError (error "Unexpected TCP request batches")
+        liftEffect (Ref.write [] calls)
+  bracket (Tcp.listen host 0 serverId (Ref.read table) handle) (liftEffect <<< Tcp.close) \server -> do
     port <- liftEffect (Tcp.port server)
-    let reject frames sendFin = do
+    let reject frames sendFin expected = do
           reply <- raw port [ Bytes.concatAll frames ] sendFin
           unless (Bytes.length reply == 0) $ throwError (error "Invalid stream received a response")
-    -- A clean FIN cannot commit staged records. A late invalid frame must
-    -- also invalidate everything before it, including valid earlier batches.
-    reject [ start, first ] true
-    reject [ start, first, Bytes.slice second 0 2 ] true
-    reject [ start, first, Bytes.slice second 0 5 ] true
-    reject [ start, first, Bytes.fromArray [ 0, 1, 0, 1 ] ] false
-    reject [ start, first, first, finish ] false
-    reject [ start, second, first, finish ] false
-    invalid <- batch [ b { port = 0 } ]
-    reject [ start, first, invalid, finish ] false
-    reject [ finish ] false
+          expectBatches expected
+    -- Every valid batch survives an incomplete or invalid suffix. A bad
+    -- record rejects its whole frame, including earlier records in it.
+    reject [ start, first, second ] true [ onlyA, onlyB ]
+    reject [ start, first, Bytes.slice second 0 2 ] true [ onlyA ]
+    reject [ start, first, Bytes.slice second 0 5 ] true [ onlyA ]
+    reject [ start, first, Bytes.fromArray [ 0, 1, 0, 1 ] ] false [ onlyA ]
+    reject [ start, first, first, finish ] false [ onlyA ]
+    reject [ start, second, first, finish ] false [ onlyB ]
+    invalid <- batch [ b, b { id = "c", port = 0 } ]
+    reject [ start, first, invalid, second, finish ] false [ onlyA ]
+    reject [ finish ] false []
     for_ [ request { clusterId = "other" }, request { sender = "server" }, request { recipient = "other" } ] \wrong -> do
       bad <- header wrong
-      reject [ bad, first, finish ] false
-    rejected <- liftEffect (Ref.read calls)
-    unless (rejected == []) $ throwError (error "Invalid stream committed partial membership")
+      reject [ bad, first, finish ] false []
 
     -- The first two writes split the header length and payload. The final
     -- write also contains two complete batches and the end marker.
+    liftEffect (Ref.write Map.empty table)
     let stream = Bytes.concatAll [ start, first, second, finish ]
     reply <- raw port
       [ Bytes.slice stream 0 1, Bytes.slice stream 1 6, Bytes.slice stream 6 (Bytes.length stream) ] false
     unless (reply == Bytes.concatAll [ answer, both, finish ]) $
       throwError (error "Failed to reassemble fragmented and coalesced frames")
-    accepted <- liftEffect (Ref.read calls)
-    unless (accepted == [ Map.singleton a.id a ]) $
-      throwError (error "Expected only the winning change at the end of the stream")
+    expectBatches [ onlyA, onlyB ]
 
     let peer = { id: "server", host, port }
-    empty <- Tcp.request peer clientId Map.empty
-    unless (empty == initial) $ throwError (error "An empty request failed to bootstrap")
-    equal <- Tcp.request peer clientId initial
-    unless (Map.isEmpty equal) $ throwError (error "A repeated record was staged for commit")
+    for_ [ Map.empty, complete ] \local -> do
+      received <- liftEffect (Ref.new [])
+      Tcp.request peer clientId local \incoming -> Ref.modify_ (_ <> [ incoming ]) received
+      expectBatches (if Map.isEmpty local then [] else [ complete ])
+      batches <- liftEffect (Ref.read received)
+      unless (batches == [ complete ]) $ throwError (error "Missing TCP response batch")

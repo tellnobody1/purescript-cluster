@@ -1,6 +1,6 @@
 module Cluster.Membership
   ( Node, Endpoint, Change, Membership, Update, validId, validHost, canonicalHost, sameHost, validEndpoint
-  , normalizeChange, insertUnique, fromChanges, wins, merge, change, updateContact, nextPeer
+  , normalizeChange, insertUnique, fromChanges, merge, change, updateContact, nextPeer
   ) where
 
 import Prelude

@@ -101,6 +101,7 @@ stream = do
   let header = { clusterId: "test", sender: "a", recipient: "b" }
       local = { clusterId: "test", nodeId: "b" }
       sink = Sync.incoming local (Just "a")
+      unexpected _ = throw "Unexpected sync batch"
       prefix = String.fromCharArray (Array.replicate 93 'x')
       entry i =
         { id: prefix <> show i, host: "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"
@@ -115,30 +116,33 @@ stream = do
   first <- pull empty
   end <- empty
   check (end == Nothing) "Empty membership produced a batch"
-  receiver <- sink Map.empty
+  receiver <- sink unexpected
   reject receiver.finish "Accepted stream without a header"
-  wrong <- Sync.incoming local (Just "other") Map.empty
+  wrong <- Sync.incoming local (Just "other") unexpected
   reject (wrong.accept first) "Accepted an unexpected sync sender"
   receiver.accept first
-  blank <- receiver.finish
-  check (blank == { sender: "a", changes: Map.empty }) "Empty sync changed membership"
-  let old = entry 100
-      baseline = Map.singleton old.id old
-  duplicate <- sink baseline
+  sender <- receiver.finish
+  check (sender == "a") "Empty sync lost its sender"
+  duplicate <- sink (const (pure unit))
   duplicate.accept first
-  repeated <- encode Wire.syncBatchCodec { changes: [ old ] }
+  repeated <- encode Wire.syncBatchCodec { changes: [ entry 100 ] }
   duplicate.accept repeated
   reject (duplicate.accept repeated) "Lost track of a duplicate ID across batches"
   case Membership.fromChanges (map entry (Array.range 100 599)) of
     Nothing -> throw "Invalid sync fixture"
     Just table -> do
       source <- Sync.outgoing header table
-      target <- sink baseline
-      for_ (Array.range 1 3) \_ -> pull source >>= target.accept
+      received <- Ref.new Map.empty
+      target <- sink \batch -> Ref.modify_ (Map.union batch) received
+      pull source >>= target.accept
+      pull source >>= target.accept
+      partial <- Ref.read received
+      check (between 1 499 (Map.size partial)) "First batch was not applied immediately"
+      pull source >>= target.accept
+      result <- Ref.read received
       done <- source
-      result <- target.finish
-      check (done == Nothing && result.changes == Map.delete old.id table)
-        "Stream failed to stage exactly the winning changes"
+      check (done == Nothing && result == table) "Missing records before the end marker"
+      void target.finish
 
 convergence :: Effect Unit
 convergence = do

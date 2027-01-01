@@ -87,9 +87,9 @@ run config = bracket (Cluster.open config) (liftEffect <<< Cluster.close) \clust
 2. Configure at least one path to a common seed. Seeds are contact addresses.
    Opening a node enrolls neither the node nor its seeds. Advertise reachable
    IPv4 or IPv6 literals and ports 1–65535, using a common address family.
-   If TCP synchronization at a member's recorded address fails, the node tries
-   the configured seed address for that ID when it differs. Only membership
-   changes can update the recorded address.
+   If the TCP exchange fails, the node tries a different configured seed
+   address for the same ID, provided the peer is still current. Local storage
+   errors propagate to the caller of `gossip` and skip this retry.
 3. Explicitly join each member once, including the first node. For example,
    call `admitB` on A. A later join can change an endpoint or undo a removal,
    so keep membership administration separate from process startup.
@@ -114,9 +114,12 @@ even when the number of peers divides the sync interval.
   chosen at random. After that, full synchronization runs every 30 active ticks
   to repair lost, displaced or expired deltas.
 
-When both are due, they run concurrently. The node waits for both results,
-discards replies from peers replaced during the round, and saves the combined
-changes once. It applies the UDP result only to the probed endpoint.
+When both are due, they run concurrently. The node commits each TCP batch
+as it arrives, then merges the UDP reply separately when both finish. If
+another operation replaces a peer during the round, the node discards that
+peer's remaining replies. A rejoin learned through the same TCP exchange
+can still be followed by more batches. UDP health applies only to the
+probed endpoint.
 Overlapping ticks are skipped. Either transport can make progress when the
 other is unavailable. Closing the cluster stops both listeners and interrupts
 an outstanding tick.
@@ -129,9 +132,9 @@ restart and never changes ownership.
 
 ## TCP synchronization
 
-The initiator streams its membership first. The receiver merges the completed
-stream and sends its resulting membership back over the same connection.
-Each direction uses the same sequence.
+The initiator streams its membership first. Once the receiver gets the end
+marker, it sends its current membership back over the same connection. Each
+direction uses the same sequence.
 
 1. A `SyncHeader` identifies the cluster, sender and recipient.
 2. Zero or more nonempty `SyncBatch` messages carry records in strictly
@@ -141,9 +144,16 @@ Each direction uses the same sequence.
 Every frame starts with a four-byte big-endian payload length. Each payload
 is at most 64 KiB. There is no byte limit on the complete membership.
 The sender walks an immutable view one batch at a time and pauses when the
-socket's write buffer fills. The receiver stages only winning changes and
-checks them against the latest local view before committing. Invalid or
-interrupted streams leave that direction's staged changes unapplied.
+socket's write buffer fills. The receiver validates a whole batch, compares
+its records with the latest local membership and atomically saves only the
+winning changes. They become visible and eligible for gossip immediately
+after the save. The receiver keeps the last ID to check ordering across
+batches, without accumulating changes for the whole stream.
+
+A disconnect, malformed batch or failed save ends the exchange. Earlier
+batches stay committed. A failed or incomplete batch has no effect. The next
+full sync starts from the beginning and skips writes for records already
+up to date. Only the end marker signals a complete stream.
 
 Each listener admits up to 16 concurrent exchanges. Connections close after
 10 seconds of inactivity or two minutes in total. All peers must speak the
