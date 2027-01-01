@@ -1,6 +1,6 @@
 module Cluster.Membership
   ( Node, Endpoint, Change, Membership, Update, validId, validHost, canonicalHost, sameHost, validEndpoint
-  , normalizeChange, fromChanges, wins, merge, change, updateContact, nextPeer
+  , normalizeChange, insertUnique, fromChanges, wins, merge, change, updateContact, nextPeer
   ) where
 
 import Prelude
@@ -61,13 +61,14 @@ normalizeChange entry
   | validEndpoint entry = Just (entry { host = canonicalHost entry.host })
   | otherwise = Nothing
 
+insertUnique :: Membership -> Change -> Maybe { entry :: Change, table :: Membership }
+insertUnique table raw = do
+  entry <- normalizeChange raw
+  if Map.member entry.id table then Nothing
+  else Just { entry, table: Map.insert entry.id entry table }
+
 fromChanges :: Array Change -> Maybe Membership
-fromChanges = Array.foldRecM insert Map.empty
-  where
-  insert table raw = do
-    entry <- normalizeChange raw
-    if Map.member entry.id table then Nothing
-    else Just (Map.insert entry.id entry table)
+fromChanges = Array.foldRecM (\table raw -> _.table <$> insertUnique table raw) Map.empty
 
 -- Concurrent changes to one ID can share a revision. Removal wins a tie,
 -- then host and port order break ties between simultaneous joins.

@@ -9,10 +9,11 @@ import Cluster.Wire as Wire
 import Control.Promise (Promise, toAffE)
 import Data.Array as Array
 import Data.Either (isLeft)
-import Data.Foldable (any, fold, for_)
+import Data.Foldable (all, any, fold, for_)
 import Data.Map as Map
+import Data.Maybe (Maybe(..))
 import Data.Nullable (toMaybe)
-import Effect (Effect)
+import Effect (Effect, foreachE)
 import Effect.Aff (Aff, attempt, bracket, error, throwError)
 import Effect.Class (liftEffect)
 import Effect.Exception (throw)
@@ -31,7 +32,7 @@ host = "127.0.0.1"
 config :: String -> Array Node -> Cluster.Config
 config nodeId seeds =
   { clusterId: "test", nodeId, seeds, host, port: 0
-  , storage: { load: pure [], save: const (pure unit) }
+  , storage: { load: const (pure unit), save: const (pure unit) }
   }
 
 withPeer :: Cluster.Config -> (Peer -> Aff Unit) -> Aff Unit
@@ -45,7 +46,7 @@ removed :: String -> Cluster.Change
 removed id = { id, host: "", port: 0, removed: true, revision: 2.0 }
 
 withRestored :: Cluster.Config -> Array Cluster.Change -> (Peer -> Aff Unit) -> Aff Unit
-withRestored opts changes = withPeer (opts { storage = opts.storage { load = pure changes } })
+withRestored opts changes = withPeer (opts { storage = opts.storage { load = foreachE changes } })
 
 check :: Boolean -> String -> Aff Unit
 check ok reason = unless ok (throwError (error reason))
@@ -135,6 +136,20 @@ movedSeeds = withPeer (config "a" []) \oldA -> withPeer (config "b" []) \oldB ->
         Cluster.gossip a.cluster
         expectHealth a "b" Reachable
 
+-- A store can emit IDs out of order. The removed seed is still B's first
+-- contact, followed by the active peer discovered solely from storage.
+restoredContacts :: Aff Unit
+restoredContacts = withPeer (config "a" []) \a ->
+  withRestored (config "c" []) [ removed "c" ] \c -> do
+    liftEffect $ Cluster.join c.cluster c.node
+    withRestored (config "b" [ c.node ]) [ removed "c", active a.node ] \b -> do
+      expectIds b [ "a" ]
+      Cluster.gossip b.cluster
+      expectIds b [ "a", "c" ]
+      expectHealth b "c" Reachable
+      Cluster.gossip b.cluster
+      expectHealth b "a" Reachable
+
 -- B's ACK contains its rejoin, while only its full state contains C's removal.
 -- Both replies must count, regardless of which transport finishes first.
 concurrentRejoin :: Aff Unit
@@ -155,7 +170,7 @@ failedSave = do
   attempted <- liftEffect (Ref.new [])
   let old = active { id: "c", host, port: 7946 }
       save rows = Ref.write rows attempted *> throw "disk full"
-      storage = { load: pure [ old ], save }
+      storage = { load: \emit -> emit old, save }
   withPeer ((config "a" []) { storage = storage }) \a -> do
     let changes = Map.insert "d" (removed "d") (Map.singleton "c" (removed "c"))
     result <- attempt (Tcp.request a.node { clusterId: "test", nodeId: "b" } changes)
@@ -265,8 +280,10 @@ largeSync = do
   check (sent == [ [ last ] ]) "The sender rewrote unchanged tombstones"
   check (received == [ changes ]) "Expected one batch of missing tombstones"
   for_ [ receiver, sender ] \side -> do
-    rows <- liftEffect side.storage.load
-    check (rows == Array.snoc changes last) "Missing records after sync and restart"
+    rows <- liftEffect side.rows
+    let present entry = Map.lookup entry.id rows == Just entry
+    check (Map.size rows == Array.length changes + 1 && present last && all present changes)
+      "Missing records after sync and restart"
 
 mutualRemoval :: Aff Unit
 mutualRemoval = withPeer (config "a" []) \a -> withPeer (config "b" [ a.node ]) \b -> do
@@ -286,6 +303,7 @@ verify = do
   discovery
   repair
   movedSeeds
+  restoredContacts
   concurrentRejoin
   failedSave
   bootstrap

@@ -26,7 +26,7 @@ dynamo-cluster:
 ## Run a node
 
 This loopback example keeps one record per member ID in memory. Use a durable
-store in a deployment. The example imports `aff`, `arrays`, `effect`,
+store in a deployment. The example imports `aff`, `effect`,
 `foldable-traversable`, `ordered-collections`, `prelude`, `refs` and `tailrec`
 in addition to `dynamo-cluster`.
 
@@ -35,10 +35,10 @@ module Example where
 
 import Prelude
 import Cluster as Cluster
-import Control.Monad.Rec.Class (forever)
-import Data.Array as Array
+import Control.Monad.Rec.Class (Step(..), forever, tailRecM)
 import Data.Foldable (foldl)
 import Data.Map as Map
+import Data.Map.Internal (MapIterStep(..), stepAsc, toMapIter)
 import Effect (Effect)
 import Effect.Aff (Aff, Milliseconds(..), bracket, delay)
 import Effect.Class (liftEffect)
@@ -48,8 +48,13 @@ memoryStore :: Effect Cluster.Storage
 memoryStore = do
   rows <- Ref.new Map.empty
   let upsert table change = Map.insert change.id change table
+      load emit = do
+        let step cursor = case stepAsc cursor of
+              IterDone -> pure (Done unit)
+              IterNext _ entry next -> emit entry $> Loop next
+        Ref.read rows >>= tailRecM step <<< toMapIter
   pure
-    { load: Array.fromFoldable <$> Ref.read rows
+    { load
     , save: \changes -> Ref.modify_ (\table -> foldl upsert table changes) rows
     }
 
@@ -150,15 +155,21 @@ Bind `Cluster.Storage` to one cluster ID and local node ID. The host is
 responsible for that identity binding, data integrity and atomic writes. If
 nodes share a database, key records by `(clusterId, localNodeId, change.id)`.
 
-- `load :: Effect (Array Change)` runs once at startup. Return the latest
-  record for each member ID, including removals, or `[]` for a new node.
-  Throw on a read failure or identity mismatch. Duplicate IDs, invalid records
-  and revisions outside the integer range 1–4294967295 prevent startup.
+- `load :: (Change -> Effect Unit) -> Effect Unit` runs once before either
+  socket opens. Scan the store with a cursor or bounded pages. Call the callback
+  synchronously once per member ID with its latest record, including removals,
+  in any order. An empty store makes no calls. Finish the scan before returning
+  and discard the callback. Throw on a read failure or identity mismatch.
+  Propagate callback errors so a duplicate ID, invalid record or revision outside
+  the integer range 1–4294967295 stops the scan and aborts startup.
 - `save :: Array Change -> Effect Unit` receives only changed records, once
   per nonempty batch. In one synchronous transaction, insert or replace each
   supplied record and leave all other rows intact. Roll back and throw if
   any write fails. The library publishes and gossips changes only after
   `save` succeeds. A failed inbound write receives no reply.
+
+Startup builds the in-memory membership and contact maps in one pass, without
+buffering a separate array of records.
 
 Each `Cluster.Change` contains `id`, `host`, `port`, `revision` and `removed`.
 Persist a removal as a record with `removed = true`, an empty host and port

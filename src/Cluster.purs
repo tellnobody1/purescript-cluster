@@ -34,10 +34,10 @@ type Node = Membership.Node
 
 type Change = Membership.Change
 
--- Bind the store to one cluster and local node. Load one row per ID,
--- including tombstones. Save must atomically upsert the supplied rows.
+-- Bind the store to one cluster and local node. Emit one row per ID
+-- synchronously, including tombstones. Save each batch atomically.
 type Storage =
-  { load :: Effect (Array Change)
+  { load :: (Change -> Effect Unit) -> Effect Unit
   , save :: Array Change -> Effect Unit
   }
 
@@ -86,9 +86,14 @@ identityOf { clusterId, nodeId } = { clusterId, nodeId }
 
 loadView :: Config -> Map String Node -> Effect View
 loadView config seeds = do
-  records <- config.storage.load
-  table <- maybe (throw "Invalid or duplicate membership records") pure (Membership.fromChanges records)
-  let contacts = foldl (Membership.updateContact config.nodeId seeds) (Map.delete config.nodeId seeds) table
+  pending <- Ref.new { table: Map.empty, contacts: Map.delete config.nodeId seeds }
+  config.storage.load \raw -> do
+    view <- Ref.read pending
+    { entry, table } <- maybe (throw "Invalid or duplicate membership record") pure
+      (Membership.insertUnique view.table raw)
+    let contacts = Membership.updateContact config.nodeId seeds view.contacts entry
+    Ref.write { table, contacts } pending
+  { table, contacts } <- Ref.read pending
   pure { table, contacts, health: Map.empty }
 
 -- Opening a node never enrolls it. Bind TCP first so port zero can select

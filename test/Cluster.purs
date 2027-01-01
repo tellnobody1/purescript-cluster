@@ -17,7 +17,7 @@ import Data.Maybe (Maybe(..))
 import Data.Nullable (toMaybe)
 import Data.Number as Number
 import Data.String.CodeUnits as String
-import Effect (Effect)
+import Effect (Effect, foreachE)
 import Effect.Aff (Aff, attempt, bracket)
 import Effect.Class (liftEffect)
 import Effect.Console (log)
@@ -166,7 +166,7 @@ convergence = do
 
 persistence :: Aff Unit
 persistence = do
-  { storage, writes } <- liftEffect (store [])
+  { storage, rows, writes } <- liftEffect (store [])
   let a = { id: "a", host: "127.0.0.1", port: 8000 }
       b = { id: "b", host: "127.0.0.1", port: 8001 }
       active node = { id: node.id, host: node.host, port: node.port, revision: 1.0, removed: false }
@@ -177,15 +177,24 @@ persistence = do
         result <- attempt (withNode opts (const (pure unit)))
         liftEffect $ check (isLeft result) label
       loading load = config { storage = storage { load = load } }
+      loadOne entry = loading (\emit -> emit entry)
   rejectOpen (config { seeds = [ b, b ] }) "Duplicate seed IDs"
-  rejectOpen (loading (throw "unavailable")) "Failed load treated as an empty store"
-  for_ [ [ active a, active a ], [ active a, removed ], [ removed { port = 1 } ]
-       , [ (active b) { host = "" } ], [ (active b) { id = "" } ] ] \bad ->
-    rejectOpen (loading (pure bad)) "Invalid or duplicate record loaded"
+  rejectOpen (loading (\emit -> emit (active a) *> throw "unavailable")) "Opened after a partial read"
+  for_ [ [ active a, active a ], [ active a, active b, removed ], [ removed { port = 1 } ]
+       , [ active a, (active b) { host = "" } ], [ (active b) { id = "" } ] ] \bad -> do
+    continued <- liftEffect (Ref.new false)
+    let load emit = foreachE bad emit *> Ref.write true continued
+    rejectOpen (loading load) "Invalid or duplicate record loaded"
+    more <- liftEffect (Ref.read continued)
+    liftEffect $ check (not more) "Kept reading after an invalid record"
   for_ [ -1.0, 0.0, 1.5, 4294967296.0, Number.nan, Number.infinity ] \revision ->
-    rejectOpen (loading (pure [ removed { revision = revision } ])) "Invalid stored revision loaded"
-  withNode (loading (pure [ removed { revision = 4294967295.0 } ])) \cluster ->
+    rejectOpen (loadOne (removed { revision = revision })) "Invalid stored revision loaded"
+  withNode (loadOne (removed { revision = 4294967295.0 })) \cluster ->
     reject (Cluster.join cluster a) "Rejoin wrapped an exhausted revision"
+  withNode (loadOne ((active b) { host = "0:0:0:0:0:0:0:1" })) \cluster -> do
+    members <- Cluster.members cluster
+    check (members == [ { id: b.id, host: "::1", port: b.port, reachability: Unknown } ])
+      "Loaded an unnormalized endpoint"
   withNode config \cluster -> do
     for_ [ "", "localhost", "0.0.0.0", "::", "0:0:0:0:0:0:0:0", "https://a/" ] \host ->
       reject (Cluster.join cluster (a { host = host })) "Accepted an invalid peer host"
@@ -207,8 +216,9 @@ persistence = do
     previous <- writes
     check (Array.length previous == 3) "Opening rewrote stored records"
     Cluster.join restored a
-    rows <- storage.load
-    check (rows == [ (active a) { revision = 3.0 }, active b ])
+    stored <- rows
+    let expected = Map.insert a.id ((active a) { revision = 3.0 }) (Map.singleton b.id (active b))
+    check (stored == expected)
       "Rejoin lost a removal revision or overwrote an unrelated record"
   let failed = storage { save = \_ -> throw "disk full" }
   withNode (config { storage = failed }) \blocked -> do
