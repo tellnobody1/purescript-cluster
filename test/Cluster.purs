@@ -7,7 +7,7 @@ import Cluster as Cluster
 import Cluster.Membership as Membership
 import Cluster.Wire as Wire
 import Control.Promise (Promise, fromAff)
-import Data.Either (isLeft)
+import Data.Either (Either(..), isLeft)
 import Data.Foldable (for_)
 import Data.Map as Map
 import Data.Maybe (Maybe(..))
@@ -44,7 +44,8 @@ wire exchange heartbeat = do
   let a = { id: "a", host: "127.0.0.1", port: 7946, revision: 1.0, removed: false }
       b = { id: "b", host: "", port: 0, revision: 4294967295.0, removed: true }
       state = { clusterId: "test", nodeId: "a", changes: [ a, b ] }
-  fixture Wire.exchangeCodec { recipient: "b", state } exchange
+  encoded <- encode Wire.stateCodec state
+  fixture Wire.exchangeCodec { recipient: "b", state: encoded } exchange
   fixture Wire.heartbeatCodec
     { clusterId: "test", sender: "a", recipient: "b", nonce: "00000000-0000-4000-8000-000000000001"
     , ack: false, changes: [ b ]
@@ -54,6 +55,14 @@ wire exchange heartbeat = do
     check (Membership.fromChanges bad == Nothing) "Invalid membership accepted"
   let endpoint = { host: a.host, port: a.port }
   check (isLeft (Membership.change b.id (Just endpoint) (Map.singleton b.id b))) "Revision wrapped"
+  let expanded = endpoint { host = "0:0:0:0:0:0:0:1" }
+      local = a { host = "::1" }
+      table = Map.singleton a.id local
+      joinExpanded = Membership.change a.id (Just expanded)
+  check (joinExpanded Map.empty == Right { table, changes: [ local ] }) "Joined a noncanonical address"
+  check (joinExpanded table == Right { table, changes: [] }) "Equivalent IPv6 join advanced the revision"
+  check (Membership.fromChanges [ a { host = expanded.host } ] == Just table)
+    "Gossip retained a noncanonical address"
 
 convergence :: Effect Unit
 convergence = do
@@ -62,15 +71,18 @@ convergence = do
       moved = Map.singleton a.id (a { revision = 2.0, port = 8000 })
       deleted = Map.singleton a.id (a { revision = 2.0, host = "", port = 0, removed = true })
       rejoined = Map.singleton a.id (a { revision = 3.0 })
-      other = Map.singleton "b" (a { id = "b", port = 8001 })
+      b = a { id = "b", port = 8001 }
+      other = Map.singleton b.id b
       views = [ Map.empty, old, Map.union old other, moved, deleted, rejoined, other
               , Map.singleton a.id (a { revision = 2.0, port = 8002 })
               , Map.singleton a.id (a { revision = 2.0, host = "127.0.0.2" }) ]
-      merge = Membership.merge
+      merge x y = (Membership.merge x y).table
   check (merge deleted moved == deleted) "A concurrent endpoint change defeated removal"
   check (merge old deleted == deleted && merge deleted rejoined == rejoined) "Stale state won"
+  check ((Membership.merge deleted (Map.union moved other)).changes == [ b ])
+    "A losing change entered the retransmission queue"
   for_ views \x -> do
-    check (merge x x == x) "Repeated gossip changed membership"
+    check (Membership.merge x x == { table: x, changes: [] }) "Repeated gossip produced changes"
     for_ views \y -> do
       check (merge x y == merge y x) "Membership depends on arrival order"
       for_ views \z ->
@@ -89,6 +101,7 @@ persistence = do
       rejectOpen opts label = do
         result <- attempt (withNode opts (const (pure unit)))
         liftEffect $ check (isLeft result) label
+      rejectSnapshot bytes = rejectOpen (config { storage = storage { load = pure (Just bytes) } })
   rejectOpen (config { seeds = [ b, b ] }) "Duplicate seed IDs"
   withNode config \cluster -> do
     for_ [ "", "localhost", "0.0.0.0", "::", "0:0:0:0:0:0:0:0", "https://a/" ] \host ->
@@ -111,7 +124,7 @@ persistence = do
     Cluster.join restored a
     bytes <- Ref.read saved
     let revision = do
-          raw <- bytes
+          raw <- bytes >>= Wire.restore
           state <- toMaybe (Wire.stateCodec.decode raw)
           table <- Membership.fromChanges state.changes
           _.revision <$> Map.lookup a.id table
@@ -124,8 +137,24 @@ persistence = do
     reject (Cluster.remove blocked b.id) "Failed write reported success"
     after <- Cluster.members blocked
     check (before == after) "Published a change after failed persistence"
-  liftEffect $ Ref.write (Just (Bytes.fromArray [ 255 ])) saved
-  rejectOpen config "Corrupt snapshot treated as an empty cluster"
+  let active = { id: a.id, host: a.host, port: a.port, revision: 1.0, removed: false }
+      removed = { id: b.id, host: "", port: 0, revision: 2.0, removed: true }
+      state changes = { clusterId: config.clusterId, nodeId: config.nodeId, changes }
+  prefix <- encode Wire.stateCodec (state [ active ])
+  raw <- encode Wire.stateCodec (state [ active, removed ])
+  altered <- encode Wire.stateCodec (state [ active, removed { id = "c" } ])
+  wrapped <- liftEffect (Wire.snapshot raw)
+  -- This small fixture has a one-byte field tag and a one-byte length.
+  -- Alter one ID byte, leaving a valid State with a stale CRC.
+  let boundary = 2 + Bytes.length prefix
+      damaged = Bytes.concatAll
+        [ Bytes.slice wrapped 0 2, altered
+        , Bytes.slice wrapped (2 + Bytes.length raw) (Bytes.length wrapped)
+        ]
+  rejectSnapshot raw "Accepted unwrapped State as a snapshot"
+  rejectSnapshot (Bytes.slice wrapped 0 boundary) "Truncation silently dropped a removal"
+  rejectSnapshot damaged "Accepted snapshot with a corrupt member ID"
+  rejectSnapshot (Bytes.fromArray [ 255 ]) "Corrupt snapshot treated as an empty cluster"
 
 verify :: Uint8Array -> Uint8Array -> Effect (Promise Unit)
 verify exchange heartbeat = fromAff do

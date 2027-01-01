@@ -20,6 +20,7 @@
             "parallel",
             "prelude",
             "protobuf",
+            "random",
             "refs",
             "strings",
             "tuples"
@@ -1384,6 +1385,16 @@
         "transformers",
         "tuples",
         "unsafe-coerce"
+      ]
+    },
+    "random": {
+      "type": "registry",
+      "version": "6.0.1",
+      "integrity": "sha256-ouP2PmeKqGlRwoy7KTDK4zb+dMZ+F4CyqtwCbzU4zpE=",
+      "dependencies": [
+        "effect",
+        "integers",
+        "prelude"
       ]
     },
     "refs": {

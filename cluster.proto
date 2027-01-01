@@ -9,11 +9,17 @@ message Change {
   bool removed = 5;
 }
 
-// Durable snapshot, also used as a full TCP response.
+// Full membership exchanged over TCP.
 message State {
   string cluster_id = 1;
   string node_id = 2;
   repeated Change changes = 3;
+}
+
+// Storage only. The checksum covers the exact encoded State bytes.
+message Snapshot {
+  bytes state = 1;
+  uint32 crc32 = 2;
 }
 
 // One length-prefixed request and one length-prefixed State per TCP connection.

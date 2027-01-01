@@ -14,10 +14,10 @@ import Cluster.Wire as Wire
 import Control.Parallel (parOneOf)
 import Data.Array as Array
 import Data.Either (either, hush)
-import Data.Foldable (all, for_, traverse_)
+import Data.Foldable (all, foldl, for_, traverse_)
 import Data.Map (Map)
 import Data.Map as Map
-import Data.Maybe (Maybe(..), fromMaybe, isJust)
+import Data.Maybe (Maybe(..), fromMaybe, isJust, maybe)
 import Data.Nullable (toMaybe)
 import Data.Tuple (Tuple(..))
 import Effect (Effect)
@@ -27,6 +27,7 @@ import Effect.Aff (Aff, attempt, bracket, catchError, generalBracket, parallel, 
 import Effect.Aff.AVar as AVar
 import Effect.Class (liftEffect)
 import Effect.Exception (throw)
+import Effect.Random (randomInt)
 import Effect.Ref (Ref)
 import Effect.Ref as Ref
 import Proto.Message (encode)
@@ -50,22 +51,29 @@ type Config =
   , storage :: { load :: Effect (Maybe Uint8Array), save :: Uint8Array -> Effect Unit }
   }
 
-type View = { table :: Membership, health :: Map String Reachability }
+type View =
+  { table :: Membership
+  , contacts :: Map String Node
+  , encoded :: Uint8Array
+  , health :: Map String Reachability
+  }
 
 type Core =
   { config :: Config
+  , seeds :: Map String Node
   , view :: Ref View
   , queue :: Ref Gossip.Queue
   , closed :: AVar Unit
   }
 
+type Rotation = { probe :: String, sync :: String, untilSync :: Int, bootstrap :: Boolean }
+
 newtype Cluster = Cluster
   { core :: Core
-  , seeds :: Map String Node
   , tcp :: Tcp.Listener
   , udp :: Udp.Listener
   , port :: Int
-  , rotation :: Ref { probe :: String, sync :: String, untilSync :: Int }
+  , rotation :: Ref Rotation
   , idle :: AVar Unit
   }
 
@@ -79,8 +87,24 @@ validate config expected state
   | state.clusterId == config.clusterId && state.nodeId == expected = Membership.fromChanges state.changes
   | otherwise = Nothing
 
-snapshot :: Config -> Membership -> Wire.State
-snapshot { clusterId, nodeId } table = { clusterId, nodeId, changes: Array.fromFoldable table }
+encodeState :: Config -> Membership -> Effect Uint8Array
+encodeState { clusterId, nodeId } table = do
+  bytes <- encode Wire.stateCodec { clusterId, nodeId, changes: Array.fromFoldable table }
+  checkSize bytes
+  pure bytes
+
+loadView :: Config -> Map String Node -> Effect View
+loadView config seeds = do
+  let view table encoded =
+        { table, encoded, health: Map.empty, contacts: Membership.contacts config.nodeId seeds table }
+  config.storage.load >>= case _ of
+    Nothing -> view Map.empty <$> encodeState config Map.empty
+    Just stored -> do
+      encoded <- maybe (throw "Invalid snapshot or checksum") pure (Wire.restore stored)
+      checkSize encoded
+      case toMaybe (Wire.stateCodec.decode encoded) >>= validate config config.nodeId of
+        Just table -> pure (view table encoded)
+        Nothing -> throw "Invalid membership snapshot or mismatched cluster or node ID"
 
 -- Opening a node never enrolls it. Bind TCP first so port zero can select
 -- the same ephemeral port for both sockets. Clean up on partial startup.
@@ -91,7 +115,8 @@ open config = generalBracket start
   } pure
   where
   start = do
-    let seeds = Map.fromFoldable (map (\node -> Tuple node.id node) config.seeds)
+    let seed node = Tuple node.id (node { host = Membership.canonicalHost node.host })
+        seeds = Map.fromFoldable (map seed config.seeds)
         validSeed node = Membership.validId node.id && Membership.validEndpoint node
     core <- liftEffect do
       unless (Membership.validId config.clusterId && Membership.validId config.nodeId) $
@@ -100,24 +125,18 @@ open config = generalBracket start
         throw "Invalid cluster bind address"
       unless (all validSeed config.seeds && Map.size seeds == Array.length config.seeds) $
         throw "Invalid or duplicate cluster seed"
-      table <- config.storage.load >>= case _ of
-        Nothing -> pure Map.empty
-        Just bytes -> do
-          checkSize bytes
-          case toMaybe (Wire.stateCodec.decode bytes) >>= validate config config.nodeId of
-            Just restored -> pure restored
-            Nothing -> throw "Invalid membership snapshot or mismatched cluster or node ID"
-      view <- Ref.new { table, health: Map.empty }
+      view <- loadView config seeds >>= Ref.new
       queue <- Ref.new Gossip.empty
       closed <- Signal.empty
-      pure { config, view, queue, closed }
-    rotation <- liftEffect $ Ref.new { probe: "", sync: "", untilSync: 0 }
+      pure { config, seeds, view, queue, closed }
+    rotation <- liftEffect $ Ref.new
+      { probe: config.nodeId, sync: config.nodeId, untilSync: 0, bootstrap: true }
     idle <- AVar.new unit
     tcp <- Tcp.listen config.host config.port (acceptSync core)
     catchError (do
       number <- liftEffect $ Tcp.port tcp
       udp <- Udp.listen config.host number config.clusterId config.nodeId core.queue (merge core)
-      pure (Cluster { core, seeds, tcp, udp, port: number, rotation, idle }))
+      pure (Cluster { core, tcp, udp, port: number, rotation, idle }))
       \err -> liftEffect (Tcp.close tcp) *> throwError err
 
 port :: Cluster -> Int
@@ -135,15 +154,14 @@ ensureOpen core = do
 
 -- Only committed changes enter the resend queue. Retransmissions and stale
 -- snapshots neither reset the budget nor extend the lifetime of a change.
-commit :: Core -> View -> Membership -> Effect Unit
-commit core old table = when (table /= old.table) do
-  bytes <- encode Wire.stateCodec (snapshot core.config table)
-  checkSize bytes
-  core.config.storage.save bytes
-  let unchanged id _ = Map.lookup id table == Map.lookup id old.table
-      changed = Map.filterWithKey (\id entry -> Map.lookup id old.table /= Just entry) table
-  Ref.modify_ (Gossip.enqueue (Array.fromFoldable changed)) core.queue
-  Ref.write { table, health: Map.filterWithKey unchanged old.health } core.view
+commit :: Core -> View -> Membership.Update -> Effect Unit
+commit core old { table, changes } = unless (Array.null changes) do
+  encoded <- encodeState core.config table
+  Wire.snapshot encoded >>= core.config.storage.save
+  let contacts = Membership.contacts core.config.nodeId core.seeds table
+      health = foldl (\acc entry -> Map.delete entry.id acc) old.health changes
+  Ref.modify_ (Gossip.enqueue changes) core.queue
+  Ref.write { table, encoded, contacts, health } core.view
 
 merge :: Core -> Membership -> Effect Unit
 merge core incoming = unless (Map.isEmpty incoming) do
@@ -176,67 +194,72 @@ members (Cluster c) = do
 
 acceptSync :: Core -> Uint8Array -> Effect (Maybe Uint8Array)
 acceptSync core bytes = case toMaybe (Wire.exchangeCodec.decode bytes) of
-  Just { recipient, state }
-    | recipient == core.config.nodeId && state.nodeId /= recipient
-    , Membership.validId state.nodeId
+  Just { recipient, state: raw }
+    | recipient == core.config.nodeId
+    , Just state <- toMaybe (Wire.stateCodec.decode raw)
+    , state.nodeId /= recipient && Membership.validId state.nodeId
     , Just incoming <- validate core.config state.nodeId state -> do
         merge core incoming
-        view <- Ref.read core.view
-        Just <$> encode Wire.stateCodec (snapshot core.config view.table)
+        Just <<< _.encoded <$> Ref.read core.view
   _ -> pure Nothing
 
--- An explicit replacement invalidates replies still in flight. Both
--- transports can discover the same seed concurrently. Accept that case
--- only if the new entry is the one this peer also supplied.
-stillCurrent :: Node -> View -> View -> Maybe Membership -> Boolean
-stillCurrent peer before current incoming =
-  let previous = Map.lookup peer.id before.table
-      latest = Map.lookup peer.id current.table
-  in previous == latest || case previous, latest of
-    Nothing, Just entry -> entry.host == peer.host && entry.port == peer.port &&
-      (incoming >>= Map.lookup peer.id) == latest
-    _, _ -> false
+-- A configured address is an alternate route, never an administrative
+-- change. The peer must still identify the expected cluster and node.
+sync :: Core -> Uint8Array -> Node -> Aff (Maybe Membership)
+sync core state peer = do
+  request <- encode Wire.exchangeCodec { recipient: peer.id, state }
+  let exchange target = do
+        result <- attempt (Tcp.request target.host target.port request)
+        pure (hush result >>= toMaybe <<< Wire.stateCodec.decode >>= validate core.config peer.id)
+  response <- exchange peer
+  case response, Map.lookup peer.id core.seeds of
+    Nothing, Just seed | seed /= peer -> exchange seed
+    _, _ -> pure response
 
--- TCP is independent of UDP success. A partition can drop all heartbeats
--- and still allow full repair on a later round.
-sync :: Core -> Node -> Aff Unit
-sync core peer = do
-  view <- liftEffect (Ref.read core.view)
-  request <- encode Wire.exchangeCodec { recipient: peer.id, state: snapshot core.config view.table }
-  result <- attempt (Tcp.request peer.host peer.port request)
-  let response = hush result >>= toMaybe <<< Wire.stateCodec.decode >>= validate core.config peer.id
-  for_ response \incoming -> liftEffect do
-    current <- Ref.read core.view
-    when (stillCurrent peer view current response) (merge core incoming)
-
-heartbeat :: Cluster -> Node -> Aff Unit
-heartbeat (Cluster c) peer = do
-  before <- liftEffect $ Ref.read c.core.view
-  response <- Udp.probe c.udp peer
-  liftEffect do
-    current <- Ref.read c.core.view
-    when (stillCurrent peer before current response) do
-      for_ response (merge c.core)
-      let outcome = if isJust response then Reachable else Unreachable
-      Ref.modify_ (\view -> case Map.lookup peer.id view.table of
-        Just entry | entry.host == peer.host && entry.port == peer.port ->
-          view { health = Map.insert peer.id outcome view.health }
-        _ -> view) c.core.view
+recordHealth :: Core -> Node -> Reachability -> Effect Unit
+recordHealth core peer outcome = Ref.modify_ update core.view
+  where
+  update view = case Map.lookup peer.id view.table of
+    Just entry | entry.host == peer.host && entry.port == peer.port ->
+      view { health = Map.insert peer.id outcome view.health }
+    _ -> view
 
 -- Rotate the two cursors independently so periodic sync reaches every peer
 -- even when the number of peers divides the sync interval.
+advance :: Rotation -> Node -> Maybe Node -> Boolean -> Effect Rotation
+advance rotation peer target synced = case target of
+  Nothing -> pure (rotation { probe = peer.id, untilSync = rotation.untilSync - 1 })
+  Just node -> do
+    let bootstrap = rotation.bootstrap && not synced
+    untilSync <- if bootstrap then randomInt 0 3 else pure 29
+    pure { probe: peer.id, sync: node.id, untilSync, bootstrap }
+
 roundTrip :: Cluster -> Aff Unit
-roundTrip cluster@(Cluster c) = do
-  view <- liftEffect (Ref.read c.core.view)
+roundTrip (Cluster c) = do
+  before <- liftEffect (Ref.read c.core.view)
   rotation <- liftEffect (Ref.read c.rotation)
-  let next cursor = Membership.nextPeer c.core.config.nodeId c.seeds cursor view.table
+  let next cursor = Membership.nextPeer cursor before.contacts
   for_ (next rotation.probe) \peer -> do
-    let full = if rotation.untilSync == 0 then next rotation.sync else Nothing
-    liftEffect $ Ref.write
-      { probe: peer.id, sync: fromMaybe rotation.sync (_.id <$> full)
-      , untilSync: if isJust full then 29 else rotation.untilSync - 1
-      } c.rotation
-    sequential $ parallel (heartbeat cluster peer) *> parallel (traverse_ (sync c.core) full)
+    let target = if rotation.untilSync == 0 then next rotation.sync else Nothing
+        full = maybe (pure Nothing) (sync c.core before.encoded) target
+    Tuple probe response <- sequential $
+      Tuple <$> parallel (Udp.probe c.udp peer) <*> parallel full
+    liftEffect do
+      ensureOpen c.core
+      current <- Ref.read c.core.view
+      -- Check both replies before applying either. A rejoin in one reply
+      -- must not invalidate the other, but an external replacement must.
+      let unchanged node = Map.lookup node.id before.table == Map.lookup node.id current.table
+          accepted = if all unchanged target then response else Nothing
+          probed = unchanged peer && probe.sent
+          delta = if probed then probe.reply else Nothing
+          incoming = case accepted, delta of
+            Just table, Just changes -> (Membership.merge table changes).table
+            Just table, _ -> table
+            _, _ -> fromMaybe Map.empty delta
+      commit c.core current (Membership.merge current.table incoming)
+      when probed $ recordHealth c.core peer (if isJust delta then Reachable else Unreachable)
+      advance rotation peer target (isJust accepted) >>= flip Ref.write c.rotation
 
 -- The caller sets the tick frequency. Overlapping ticks are skipped.
 gossip :: Cluster -> Aff Unit

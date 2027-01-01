@@ -36,6 +36,18 @@ withPeer :: Cluster.Config -> (Peer -> Aff Unit) -> Aff Unit
 withPeer opts use = bracket (Cluster.open opts) (liftEffect <<< Cluster.close) \cluster ->
   use { cluster, node: { id: opts.nodeId, host: opts.host, port: Cluster.port cluster } }
 
+active :: Node -> Wire.Change
+active node = { id: node.id, host: node.host, port: node.port, revision: 1.0, removed: false }
+
+removed :: String -> Wire.Change
+removed id = { id, host: "", port: 0, removed: true, revision: 2.0 }
+
+withRestored :: Cluster.Config -> Array Wire.Change -> (Peer -> Aff Unit) -> Aff Unit
+withRestored opts changes use = do
+  bytes <- encode Wire.stateCodec { clusterId: opts.clusterId, nodeId: opts.nodeId, changes }
+  saved <- liftEffect (Wire.snapshot bytes)
+  withPeer (opts { storage = opts.storage { load = pure (Just saved) } }) use
+
 check :: Boolean -> String -> Aff Unit
 check ok reason = unless ok (throwError (error reason))
 
@@ -91,18 +103,70 @@ repair = withPeer (config "a" []) \a -> withPeer (config "b" [ a.node ]) \b -> d
   Cluster.gossip b.cluster
   expectHealth b "a" Unreachable
   expectIds b [ "a", "b" ]
-  let removed id = { id, host: "", port: 0, removed: true, revision: 2.0 }
-      changes = [ removed "b" ] <> map (removed <<< append "old-" <<< show) (Array.range 1 500)
-  saved <- encode Wire.stateCodec { clusterId: "test", nodeId: "a", changes }
-  check (Bytes.length saved > 1200) "TCP test snapshot must exceed a datagram"
-  let opts = (config "a" []) { port = a.node.port, storage = { load: pure (Just saved), save: const (pure unit) } }
-  withPeer opts \restarted -> do
+  let changes = [ removed "b" ] <> map (removed <<< append "old-" <<< show) (Array.range 1 500)
+  bytes <- encode Wire.stateCodec { clusterId: "test", nodeId: "a", changes }
+  check (Bytes.length bytes > 1200) "TCP test snapshot must exceed a datagram"
+  withRestored ((config "a" []) { port = a.node.port }) changes \restarted -> do
     for_ (Array.range 3 30) \_ -> Cluster.gossip b.cluster
     expectHealth b "a" Reachable
     expectIds b [ "a", "b" ]
     Cluster.gossip b.cluster
     expectIds b [ "a" ]
     expectIds restarted [ "a" ]
+
+-- After both addresses change, each node knows only its own new membership
+-- record. The configured seed is the only route to the other node.
+movedSeeds :: Aff Unit
+movedSeeds = withPeer (config "a" []) \oldA -> withPeer (config "b" []) \oldB -> do
+  let previous = map active [ oldA.node, oldB.node ]
+  withPeer (config "a" []) \reserved ->
+    withRestored (config "b" [ reserved.node ]) previous \b -> do
+      liftEffect $ Cluster.close reserved.cluster
+      withRestored ((config "a" [ b.node ]) { port = reserved.node.port }) previous \a -> do
+        liftEffect do
+          Cluster.close oldA.cluster
+          Cluster.close oldB.cluster
+          Cluster.join a.cluster a.node
+          Cluster.join b.cluster b.node
+        Cluster.gossip a.cluster
+        for_ [ a, b ] \peer -> do
+          ports <- map _.port <$> liftEffect (Cluster.members peer.cluster)
+          check (ports == [ a.node.port, b.node.port ]) "Stale member hid the configured seed"
+        expectHealth a "b" Unknown
+        Cluster.gossip a.cluster
+        expectHealth a "b" Reachable
+
+-- B's ACK contains its rejoin, while only its full state contains C's removal.
+-- Both replies must count, regardless of which transport finishes first.
+concurrentRejoin :: Aff Unit
+concurrentRejoin = withRestored (config "b" []) [ removed "b", removed "c" ] \b -> do
+  liftEffect $ Cluster.join b.cluster b.node
+  writes <- liftEffect (Ref.new 0)
+  let old = [ active b.node, active { id: "c", host, port: 7946 } ]
+      opts = config "a" []
+      save _ = Ref.modify_ (_ + 1) writes
+  withRestored (opts { storage = opts.storage { save = save } }) old \a -> do
+    Cluster.gossip a.cluster
+    expectIds a [ "b" ]
+    expectHealth a "b" Reachable
+    count <- liftEffect $ Ref.read writes
+    check (count == 1) "Gossip persisted intermediate state"
+
+-- A restored seed sends empty ACKs. B must choose its successor C for both
+-- transports and carry the successful probe through initial discovery.
+bootstrap :: Aff Unit
+bootstrap = withPeer (config "c" []) \old -> withPeer (config "d" [ old.node ]) \d -> do
+  liftEffect $ Cluster.close old.cluster
+  Cluster.gossip d.cluster
+  expectIds d []
+  withRestored ((config "c" []) { port = old.node.port }) [ active old.node ] \c -> do
+    withPeer (config "a" []) \a -> withPeer (config "b" [ a.node, c.node ]) \b -> do
+      Cluster.gossip b.cluster
+      expectIds b [ "c" ]
+      expectHealth b "c" Reachable
+    -- D's failed initial sync must be retried before the regular interval.
+    for_ (Array.range 1 5) \_ -> Cluster.gossip d.cluster
+    expectIds d [ "c" ]
 
 foreign import data Socket :: Type
 foreign import bindUdp ::
@@ -153,9 +217,10 @@ udpOnly = withPeer (config "a" []) \a -> do
 tcpOnly :: Aff Unit
 tcpOnly = withPeer (config "a" []) \a -> do
   let handle bytes = case toMaybe (Wire.exchangeCodec.decode bytes) of
-        Just { recipient: "b", state } | state.nodeId == "a" -> do
-          let added = { id: "c", host, port: 7946, revision: 1.0, removed: false }
-          Just <$> encode Wire.stateCodec (state { nodeId = "b", changes = [ added ] })
+        Just { recipient: "b", state: raw }
+          | Just state <- toMaybe (Wire.stateCodec.decode raw), state.nodeId == "a" -> do
+              let added = active { id: "c", host, port: 7946 }
+              Just <$> encode Wire.stateCodec (state { nodeId = "b", changes = [ added ] })
         _ -> pure Nothing
   bracket (Tcp.listen host 0 handle) (liftEffect <<< Tcp.close) \server -> do
     port <- liftEffect $ Tcp.port server
@@ -178,4 +243,12 @@ mutualRemoval = withPeer (config "a" []) \a -> withPeer (config "b" [ a.node ]) 
   expectIds b []
 
 verify :: Aff Unit
-verify = discovery *> repair *> udpOnly *> tcpOnly *> mutualRemoval
+verify = do
+  discovery
+  repair
+  movedSeeds
+  concurrentRejoin
+  bootstrap
+  udpOnly
+  tcpOnly
+  mutualRemoval

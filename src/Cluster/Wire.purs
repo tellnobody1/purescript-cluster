@@ -1,16 +1,25 @@
 module Cluster.Wire
   ( Change, State, Exchange, Heartbeat
   , stateCodec, exchangeCodec, heartbeatCodec
+  , snapshot, restore
   ) where
 
 import Prelude
 
-import Proto.Message (Message, boolean, field, int32, message, repeated, required, string, uint32)
+import Data.Maybe (Maybe(..))
+import Data.Nullable (toMaybe)
+import Effect (Effect)
+import Proto.Message (Message, boolean, byteString, encode, field, int32, message, repeated, required, string, uint32)
+import Proto.Uint8Array (Uint8Array)
 
 -- Spago consumers need no codegen step. Tests check the codecs against protoc.
 type Change = { id :: String, host :: String, port :: Int, revision :: Number, removed :: Boolean }
 type State = { clusterId :: String, nodeId :: String, changes :: Array Change }
-type Exchange = { recipient :: String, state :: State }
+
+-- A nested Protobuf message is length-delimited. Pass the cached encoding
+-- through directly and decode it only for requests addressed to this node.
+type Exchange = { recipient :: String, state :: Uint8Array }
+
 type Heartbeat =
   { clusterId :: String, sender :: String, recipient :: String
   , nonce :: String, ack :: Boolean, changes :: Array Change
@@ -32,11 +41,28 @@ stateCodec = message $
     <*> field "node_id" _.nodeId (required 2 string)
     <*> field "changes" _.changes (repeated 3 changeCodec)
 
+-- A truncated State can still decode if it ends between two changes.
+foreign import crc32 :: Uint8Array -> Number
+
+snapshotCodec :: Message { state :: Uint8Array, crc32 :: Number }
+snapshotCodec = message $
+  (\state checksum -> { state, crc32: checksum })
+    <$> field "state" _.state (required 1 byteString)
+    <*> field "crc32" _.crc32 (required 2 uint32)
+
+snapshot :: Uint8Array -> Effect Uint8Array
+snapshot state = encode snapshotCodec { state, crc32: crc32 state }
+
+restore :: Uint8Array -> Maybe Uint8Array
+restore bytes = do
+  saved <- toMaybe (snapshotCodec.decode bytes)
+  if crc32 saved.state == saved.crc32 then Just saved.state else Nothing
+
 exchangeCodec :: Message Exchange
 exchangeCodec = message $
   (\recipient state -> { recipient, state })
     <$> field "recipient" _.recipient (required 1 string)
-    <*> field "state" _.state (required 2 stateCodec)
+    <*> field "state" _.state (required 2 byteString)
 
 heartbeatCodec :: Message Heartbeat
 heartbeatCodec = message $

@@ -73,6 +73,9 @@ run config = bracket (Cluster.open config) (liftEffect <<< Cluster.close) \clust
 2. Configure at least one path to a common seed. Seeds are contact addresses.
    Opening a node enrolls neither the node nor its seeds. Advertise reachable
    IPv4 or IPv6 literals and ports 1–65535, using a common address family.
+   If TCP synchronization at a member's recorded address fails, the node tries
+   the configured seed address for that ID when it differs. Only membership
+   changes can update the recorded address.
 3. Explicitly join each member once, including the first node. For example,
    call `admitB` on A. A later join can change an endpoint or undo a removal,
    so keep membership administration separate from process startup.
@@ -82,20 +85,28 @@ run config = bracket (Cluster.open config) (liftEffect <<< Cluster.close) \clust
 
 ## What happens on a tick
 
+Both transports start with the next ID after the local node and wrap around
+in sorted order. They advance independently so every peer gets a full sync
+even when the number of peers divides the sync interval.
+
 - **UDP** probes one peer in ID order. A probe and its acknowledgment carry up to
   1,200 bytes each, including any recent changes. The queue retains at most
   256 distinct changes. A newer change replaces its predecessor. Each change
   rotates through up to three sends. The sender retries a missed acknowledgment
   once after 350 ms and waits another 350 ms before marking the peer unreachable.
-- **TCP** exchanges full snapshots on the first tick with a peer and every 30
-  active ticks thereafter. A separate cursor rotates through all peers even
-  when the peer count divides 30. This repairs lost, displaced or expired deltas.
+  If neither send was queued locally, the previous health hint is preserved.
+- **TCP** starts on the first tick with a peer. Until the first successful
+  exchange, each failure schedules another attempt in one to four active ticks,
+  chosen at random. After that, full synchronization runs every 30 active ticks
+  to repair lost, displaced or expired deltas.
   Each connection carries one request and one response, each prefixed with a
   four-byte big-endian length. Frames allow up to 4 MiB of payload. The snapshot
   limit reserves 128 bytes for the request envelope. Each side has a three-second
   deadline. The listener accepts up to 16 simultaneous exchanges.
 
-When both are due, they run concurrently and the tick waits for both.
+When both are due, they run concurrently. The node waits for both results,
+discards replies from peers replaced during the round, and saves the combined
+changes once. It applies the UDP result only to the probed endpoint.
 Overlapping ticks are skipped. Either transport can make progress when the
 other is unavailable. Closing the cluster stops both listeners and interrupts
 an outstanding tick.
@@ -112,14 +123,24 @@ Give each node its own atomic snapshot store. `load` returns `Nothing` on first
 use and `Just bytes` on restart. `save` must synchronously replace the snapshot
 or throw. Never reenter the cluster from a storage callback. A failed save leaves
 the previous view intact. Inbound updates that fail to persist receive no reply.
-Corrupt or mismatched snapshots fail startup.
+The store receives a Protobuf `Snapshot` with a CRC32 checksum over the encoded
+`State`. Startup rejects invalid checksums, malformed records, mismatched node
+or cluster IDs, and unwrapped `State` bytes.
 
 Each explicit change advances a per-ID revision. The highest revision wins.
-For equal revisions, removal wins, followed by the greater host string and
-then the greater port. Keep removal records indefinitely so stale peers cannot
+IPv6 addresses are normalized before comparison. Repeating the same join or
+removal leaves the revision unchanged. For equal revisions, removal wins,
+followed by the greater host string and then the greater port.
+The library keeps removal records indefinitely so stale peers cannot
 resurrect old membership. Rejoin through a peer that has seen the removal.
 Sequence changes to the same ID and wait for convergence before relying on their
 order. The protocol provides eventual convergence without a cluster-wide commit.
+
+**Capacity limit.** The complete merged `State` on every node must fit in
+4 MiB minus 128 bytes, including all retained removals. Leave room for changes
+made during a partition. Two partitions can each fit individually yet exceed
+the limit together. In that case nodes reject the oversized merge and cannot
+converge through gossip alone.
 
 ## Develop
 

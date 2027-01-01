@@ -39,16 +39,19 @@ type Context =
   }
 newtype Listener = Listener { socket :: Socket, context :: Context }
 
-transmit :: Context -> Socket -> Node -> String -> Boolean -> Effect Unit
+transmit :: Context -> Socket -> Node -> String -> Boolean -> Effect Boolean
 transmit ctx socket peer nonce ack = do
   let header =
         { clusterId: ctx.clusterId, sender: ctx.nodeId, recipient: peer.id
         , nonce, ack, changes: []
         }
   queue <- Ref.read ctx.queue
-  for_ (Gossip.packet header queue) \packet -> do
-    sent <- send socket packet.bytes peer.port peer.host
-    when sent (Ref.write packet.remaining ctx.queue)
+  case Gossip.packet header queue of
+    Nothing -> pure false
+    Just packet -> do
+      sent <- send socket packet.bytes peer.port peer.host
+      when sent (Ref.write packet.remaining ctx.queue)
+      pure sent
 
 -- Only a reply to the active probe can contribute state or change health.
 receive :: Context -> (Membership -> Effect Unit) -> Socket -> Uint8Array -> Int -> String -> Effect Unit
@@ -63,7 +66,7 @@ receive ctx merge socket bytes port host = when (Bytes.length bytes <= Gossip.ma
             void (Signal.tryPut incoming p.reply)
       else do
         merge incoming
-        transmit ctx socket { id: msg.sender, host, port } msg.nonce true
+        void (transmit ctx socket { id: msg.sender, host, port } msg.nonce true)
   where
   valid :: Heartbeat -> Boolean
   valid msg = msg.clusterId == ctx.clusterId && msg.recipient == ctx.nodeId &&
@@ -82,16 +85,18 @@ close :: Listener -> Effect Unit
 close (Listener l) = closeSocket l.socket
 
 -- Retry once before marking a peer unreachable. A single dropped packet
--- can lose either the probe or its ACK. Reuse the nonce for this probe only.
-probe :: Listener -> Node -> Aff (Maybe Membership)
+-- can lose either the probe or its ACK. If neither send was queued, there
+-- is no evidence about the peer's health.
+probe :: Listener -> Node -> Aff { sent :: Boolean, reply :: Maybe Membership }
 probe (Listener { socket, context }) peer = do
   nonce <- liftEffect uuid
   reply <- AVar.empty
   let acquire = liftEffect (Ref.write (Just { peer, nonce, reply }) context.pending)
       release _ = liftEffect (Ref.write Nothing context.pending)
-      ping = do
-        liftEffect $ catchException (const (pure unit)) (transmit context socket peer nonce false)
-        parOneOf [ Just <$> AVar.read reply, delay (Milliseconds 350.0) $> Nothing ]
-  bracket acquire release \_ -> ping >>= case _ of
-    Nothing -> ping
+      ping sent = do
+        queued <- liftEffect $ catchException (const (pure false)) (transmit context socket peer nonce false)
+        ack <- parOneOf [ Just <$> AVar.read reply, delay (Milliseconds 350.0) $> Nothing ]
+        pure { sent: sent || queued, reply: ack }
+  bracket acquire release \_ -> ping false >>= case _ of
+    { sent, reply: Nothing } -> ping sent
     result -> pure result
