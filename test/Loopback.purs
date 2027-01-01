@@ -138,7 +138,7 @@ repair = withPeer (config "a" []) \a -> withPeer (config "b" [ a.node ]) \b -> d
   expectHealth b "a" Unreachable
   expectIds b [ "a", "b" ]
   let changes = [ removed "b" ] <> map (removed <<< append "old-" <<< show) (Array.range 1 500)
-  bytes <- encode Wire.syncBatchCodec { changes }
+  bytes <- encode Wire.syncFrameCodec (Wire.emptyFrame { changes = changes })
   check (Bytes.length bytes > 1200) "TCP repair must exceed a datagram"
   withRestored ((config "a" []) { port = a.node.port }) changes \restarted -> do
     for_ (Array.range 3 30) \_ -> Cluster.gossip b.cluster
@@ -379,11 +379,18 @@ tcpOnly = withPeer (config "a" []) \a -> do
 staleResponse :: Aff Unit
 staleResponse = withPeer (config "a" []) \a -> do
   peer <- liftEffect $ replica "b" [ active { id: "c", host, port: 7946 } ]
-  let replace incoming = for_ (Map.lookup "b" incoming) \b -> do
-        Cluster.remove a.cluster b.id
-        Cluster.join a.cluster { id: b.id, host: b.host, port: b.port }
-  bracket (Tcp.listen host 0 peer.session replace) (liftEffect <<< Tcp.close) \server -> do
+  bound <- liftEffect (Ref.new 0)
+  -- The first reply can already carry C. Replace B after receiving
+  -- the request and before taking the responder's immutable view.
+  let replace = do
+        port <- Ref.read bound
+        Cluster.remove a.cluster "b"
+        Cluster.join a.cluster { id: "b", host, port }
+        peer.session.current
+      session = peer.session { current = replace }
+  bracket (Tcp.listen host 0 session peer.applyBatch) (liftEffect <<< Tcp.close) \server -> do
     port <- liftEffect (Tcp.port server)
+    liftEffect (Ref.write port bound)
     liftEffect $ Cluster.join a.cluster { id: "b", host, port }
     Cluster.gossip a.cluster
     expectIds a [ "b" ]
@@ -396,8 +403,10 @@ largeSync = do
   let changes = tombstones 10000 48999
       extra = tombstones 49000 49999 <> [ active { id: "z", host, port: 7946 } ]
   -- Every tombstone has the same encoded length.
-  sample <- encode Wire.syncBatchCodec { changes: Array.take 1 changes }
-  check (Bytes.length sample * Array.length changes > 4 * 1024 * 1024) "Expected over 4 MiB of records"
+  empty <- encode Wire.syncFrameCodec Wire.emptyFrame
+  sample <- encode Wire.syncFrameCodec (Wire.emptyFrame { changes = Array.take 1 changes })
+  let rowBytes = Bytes.length sample - Bytes.length empty
+  check (rowBytes * Array.length changes > 4 * 1024 * 1024) "Expected over 4 MiB of records"
   receiver <- liftEffect (store extra)
   sender <- liftEffect (store changes)
   let optsA seed = (config "a" [ seed ]) { storage = sender.storage }
@@ -415,7 +424,7 @@ largeSync = do
     check (Array.length writes > 1 && Array.concat writes == expected)
       "Expected multiple batches of missing records with no duplicate writes"
     for_ writes \batch -> do
-      bytes <- encode Wire.syncBatchCodec { changes: batch }
+      bytes <- encode Wire.syncFrameCodec (Wire.emptyFrame { changes = batch })
       check (not (Array.null batch) && Bytes.length bytes <= Sync.maxPayload) "Invalid persistence batch size"
     rows <- liftEffect side.rows
     let present entry = Map.lookup entry.id rows == Just entry

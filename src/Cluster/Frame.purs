@@ -5,16 +5,14 @@ import Prelude
 import Cluster.Sync (maxPayload)
 import Data.Either (fromRight)
 import Data.Foldable (foldM)
-import Data.Maybe (Maybe(..))
 import Effect (Effect)
 import Effect.Exception (throw)
 import Proto.Uint8Array (Uint8Array)
 import Proto.Uint8Array as Bytes
 
--- Four-byte big-endian lengths. Zero terminates one direction of the sync.
-encode :: Maybe Uint8Array -> Effect Uint8Array
-encode Nothing = pure (Bytes.fromArray [ 0, 0, 0, 0 ])
-encode (Just payload) = do
+-- Every four-byte big-endian length prefixes a nonempty SyncFrame.
+encode :: Uint8Array -> Effect Uint8Array
+encode payload = do
   let n = Bytes.length payload
   unless (between 1 maxPayload n) (throw "Invalid cluster frame size")
   pure $ Bytes.concatAll
@@ -23,7 +21,9 @@ encode (Just payload) = do
 size :: Uint8Array -> Effect Int
 size header = do
   unless (Bytes.length header == 4) (throw "Incomplete cluster frame length")
-  foldM step 0 [ 0, 1, 2, 3 ]
+  n <- foldM step 0 [ 0, 1, 2, 3 ]
+  when (n == 0) (throw "Empty cluster frame")
+  pure n
   where
   step prefix i = do
     let n = prefix * 256 + fromRight 255 (Bytes.index header i)

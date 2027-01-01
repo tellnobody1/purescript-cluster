@@ -15,7 +15,7 @@ import Data.Either (Either(..), isLeft)
 import Data.Foldable (foldl, for_)
 import Data.Map as Map
 import Data.Maybe (Maybe(..))
-import Data.Nullable (toMaybe)
+import Data.Nullable (notNull, toMaybe)
 import Data.Number as Number
 import Data.String.CodeUnits as String
 import Effect (Effect, foreachE)
@@ -48,58 +48,63 @@ fixture codec value bytes = do
   encoded <- encode codec value
   check (encoded == bytes) "Encoded bytes differ from protoc"
 
-wire :: Uint8Array -> Uint8Array -> Uint8Array -> Uint8Array -> Uint8Array -> Effect Unit
-wire header batch heartbeat branches rootAck = do
+wire :: Uint8Array -> Uint8Array -> Uint8Array -> Uint8Array -> Effect Unit
+wire response branches heartbeat rootAck = do
   let a = { id: "a", host: "127.0.0.1", port: 7946, revision: 1.0, removed: false }
       b = { id: "b", host: "", port: 0, revision: 4294967295.0, removed: true }
       digest n = Bytes.fromArray (Array.replicate 32 n)
       level tree = { children: map Merkle.summary (Merkle.children tree) }
       syncHeader tree =
         { clusterId: "test", sender: "a", recipient: "b", root: Merkle.summary tree
-        , firstLevel: level tree, expansion: { branches: [], speculative: [] }
+        , firstLevel: level tree
         }
       leaf = Merkle.insert a Merkle.empty
-  fixture Wire.syncHeaderCodec (syncHeader (Merkle.insert b leaf)) header
+      request tree = Wire.emptyFrame { header = notNull (syncHeader tree) }
+      reply = (request (Merkle.insert b leaf)) { changes = [ a, b ], finished = true }
+      child = Merkle.insert (a { id = "aa" }) leaf
+      parent = Merkle.insert b child
+      speculative = [ level child ]
+      comparison = Wire.emptyFrame { expansion = { branches: [ level parent ], speculative } }
+  fixture Wire.syncFrameCodec reply response
+  fixture Wire.syncFrameCodec comparison branches
+  let preview = (request parent) { expansion = { branches: [], speculative } }
+  previewBytes <- encode Wire.syncFrameCodec preview
+  check (toMaybe (Wire.syncFrameCodec.decode previewBytes) == Just preview) "Lost the speculative header branches"
+
   -- An ID can end at the root or continue with any of 65 characters.
   let prefix = String.fromCharArray (Array.replicate 95 'p')
       alphabet = String.toCharArray "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_."
       addEdge tree c = Merkle.insert (b { id = prefix <> String.singleton c }) tree
-      full = syncHeader (foldl addEdge (Merkle.insert (b { id = prefix }) Merkle.empty) alphabet)
-  fullBytes <- encode Wire.syncHeaderCodec full
-  check (Array.length full.firstLevel.children == 66 && Bytes.length fullBytes <= Sync.maxPayload
-    && toMaybe (Wire.syncHeaderCodec.decode fullBytes) == Just full)
-    "Maximum first level did not fit in a single TCP header"
-  -- Empty groups still occupy a field tag and zero length.
+      full = foldl addEdge (Merkle.insert (b { id = prefix }) Merkle.empty) alphabet
+  fullBytes <- encode Wire.syncFrameCodec (request full)
+  check (Array.length (Merkle.children full) == 66 && Bytes.length fullBytes <= Sync.maxPayload
+    && toMaybe (Wire.syncFrameCodec.decode fullBytes) == Just (request full))
+    "Maximum first level did not fit in a single TCP frame"
+
+  -- The empty expansion contains an explicit empty speculative group.
+  let expansion = Bytes.fromArray [ 18, 2, 18, 0 ]
+      pending = Bytes.fromArray [ 32, 0 ]
+      finished = Bytes.fromArray [ 32, 1 ]
+      ack = Wire.emptyFrame { finished = true }
+      malformed parts = check (toMaybe (Wire.syncFrameCodec.decode (Bytes.concatAll parts)) == Nothing)
+        "Accepted a malformed sync frame"
+  fixture Wire.syncFrameCodec ack (Bytes.concatAll [ expansion, finished ])
+  for_ [ [ expansion ], [ finished ], [ expansion, expansion, finished ]
+       , [ expansion, pending, finished ], [ expansion, Bytes.fromArray [ 32, 2 ] ]
+       , [ Bytes.fromArray [ 18, 0 ], finished ], [ Bytes.fromArray [ 18, 4, 18, 0, 18, 0 ], finished ]
+       ] malformed
+  -- These short headers have a single-byte length. Omit their last
+  -- field and adjust that length to check first_level presence.
   for_ [ Merkle.empty, leaf ] \tree -> do
-    let value = syncHeader tree
-    bytes <- encode Wire.syncHeaderCodec value
+    let value = request tree
+    bytes <- encode Wire.syncFrameCodec value
     let firstLevel = Bytes.fromArray [ 42, 0 ]
-        expansion = Bytes.fromArray [ 50, 2, 18, 0 ]
-        base = Bytes.slice bytes 0 (Bytes.length bytes - Bytes.length firstLevel - Bytes.length expansion)
-    check (bytes == Bytes.concatAll [ base, firstLevel, expansion ]
-      && toMaybe (Wire.syncHeaderCodec.decode bytes) == Just value
-      && toMaybe (Wire.syncHeaderCodec.decode (Bytes.concatAll [ bytes, expansion ])) == Nothing
-      && toMaybe (Wire.syncHeaderCodec.decode (Bytes.concatAll [ base, firstLevel ])) == Nothing
-      && toMaybe (Wire.syncHeaderCodec.decode (Bytes.concatAll [ base, expansion ])) == Nothing
-      && toMaybe (Wire.syncHeaderCodec.decode (Bytes.concatAll [ base, firstLevel, Bytes.fromArray [ 50, 0 ] ])) == Nothing)
+        base = Bytes.slice bytes 2 (Bytes.length bytes - Bytes.length firstLevel - Bytes.length expansion - Bytes.length pending)
+        header body = Bytes.concatAll [ Bytes.fromArray [ 10, Bytes.length body ], body ]
+    check (bytes == Bytes.concatAll [ header (Bytes.concatAll [ base, firstLevel ]), expansion, pending ]
+      && toMaybe (Wire.syncFrameCodec.decode bytes) == Just value)
       "Incorrect sync header field presence"
-  let child = Merkle.insert (a { id = "aa" }) leaf
-      parent = Merkle.insert b child
-      requiredBranches = [ level parent ]
-      speculative = [ level child ]
-      request = (syncHeader parent) { expansion = { branches: [], speculative } }
-      single = { branches: requiredBranches, speculative: [] }
-  fixture Wire.syncBranchesCodec { branches: requiredBranches, speculative } branches
-  requestBytes <- encode Wire.syncHeaderCodec request
-  check (toMaybe (Wire.syncHeaderCodec.decode requestBytes) == Just request) "Lost the speculative header branches"
-  singleBytes <- encode Wire.syncBranchesCodec single
-  bare <- encode Wire.branchGroupCodec requiredBranches
-  check (singleBytes == Bytes.concatAll [ bare, Bytes.fromArray [ 18, 0 ] ]
-    && toMaybe (Wire.syncBranchesCodec.decode singleBytes) == Just single
-    && toMaybe (Wire.syncBranchesCodec.decode (Bytes.concatAll [ branches, singleBytes ])) == Nothing
-    && toMaybe (Wire.syncBranchesCodec.decode bare) == Nothing)
-    "Incorrect speculative group presence"
-  fixture Wire.syncBatchCodec { changes: [ a, b ] } batch
+    malformed [ header base, expansion, pending ]
   let probe = { clusterId: "test", sender: "a", recipient: "b", nonce: "00000000-0000-4000-8000-000000000001"
               , kind: Wire.Probe false, changes: [ b ] }
   fixture Wire.heartbeatCodec probe heartbeat
@@ -128,13 +133,12 @@ framing :: Effect Unit
 framing = do
   let payload = Bytes.fromArray (Array.replicate Sync.maxPayload 123)
       extra = Bytes.fromArray [ 1 ]
-  reject (Frame.encode (Just (Bytes.fromArray []))) "Empty payload used as a record"
-  reject (Frame.encode (Just (Bytes.concatAll [ payload, extra ]))) "Oversized frame sent"
-  full <- Frame.encode (Just payload)
-  end <- Frame.encode Nothing
+  reject (Frame.encode (Bytes.fromArray [])) "Empty TCP frame sent"
+  reject (Frame.encode (Bytes.concatAll [ payload, extra ])) "Oversized frame sent"
+  full <- Frame.encode payload
   limit <- Frame.size (Bytes.slice full 0 4)
-  zero <- Frame.size end
-  check (limit == Sync.maxPayload && zero == 0) "Incorrect TCP frame length"
+  check (limit == Sync.maxPayload) "Incorrect TCP frame length"
+  reject (Frame.size (Bytes.fromArray [ 0, 0, 0, 0 ])) "Accepted a zero-length frame"
   reject (Frame.size (Bytes.slice full 0 3)) "Accepted truncated frame length"
   reject (Frame.size (Bytes.fromArray [ 0, 1, 0, 1 ])) "Accepted oversized frame"
   reject (Frame.size (Bytes.fromArray [ 255, 255, 255, 255 ])) "Frame length overflow"
@@ -248,10 +252,10 @@ persistence = do
     after <- Cluster.members blocked
     check (before == after) "Published a change after failed persistence"
 
-verify :: Uint8Array -> Uint8Array -> Uint8Array -> Uint8Array -> Uint8Array -> Effect (Promise Unit)
-verify header batch heartbeat branches rootAck = fromAff do
+verify :: Uint8Array -> Uint8Array -> Uint8Array -> Uint8Array -> Effect (Promise Unit)
+verify response branches heartbeat rootAck = fromAff do
   liftEffect do
-    wire header batch heartbeat branches rootAck
+    wire response branches heartbeat rootAck
     framing
     merkle
     convergence

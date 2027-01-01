@@ -1,6 +1,6 @@
 module Cluster.Wire
-  ( SyncHeader, Branch, SyncBranches, SyncBatch, Heartbeat, Kind(..)
-  , syncHeaderCodec, branchGroupCodec, speculativeBudget, syncBranchesCodec, syncBatchCodec, heartbeatCodec
+  ( SyncFrame, SyncHeader, Branch, SyncBranches, Heartbeat, Kind(..)
+  , emptyFrame, syncFrameCodec, branchGroupCodec, speculativeBudget, heartbeatCodec
   ) where
 
 import Prelude
@@ -8,8 +8,8 @@ import Prelude
 import Cluster.Membership (Change)
 import Cluster.Merkle (Summary)
 import Data.Either (Either(..), note)
-import Data.Nullable (notNull, null, toMaybe)
-import Proto.Message (Field, Message, alternative, boolean, byteString, choice, field, int32, message, repeated, required, string, uint32)
+import Data.Nullable (Nullable, notNull, null, toMaybe)
+import Proto.Message (Encoder, Field, Message, alternative, boolean, byteString, choice, field, int32, message, optional, repeated, required, string, uint32)
 import Proto.Uint8Array (Uint8Array)
 import Proto.Uint8Array as Bytes
 
@@ -18,9 +18,18 @@ type Branch = { children :: Array Summary }
 type SyncBranches = { branches :: Array Branch, speculative :: Array Branch }
 type SyncHeader =
   { clusterId :: String, sender :: String, recipient :: String
-  , root :: Summary, firstLevel :: Branch, expansion :: SyncBranches
+  , root :: Summary, firstLevel :: Branch
   }
-type SyncBatch = { changes :: Array Change }
+type SyncFrame =
+  { header :: Nullable SyncHeader, expansion :: SyncBranches
+  , changes :: Array Change, finished :: Boolean
+  }
+
+emptyFrame :: SyncFrame
+emptyFrame =
+  { header: null, expansion: { branches: [], speculative: [] }
+  , changes: [], finished: false
+  }
 
 data Kind = Probe Boolean | Ack Uint8Array
 
@@ -50,19 +59,18 @@ summaryCodec = message $
     <*> field "removed" _.removed (required 5 boolean)
 
 -- A normal singular Protobuf field accepts the last value. Require just
--- one occurrence at both nesting levels so a frame has a single budget.
-exactlyOnce :: forall a. Int -> Message a -> Field a
+-- one occurrence for the speculative budget and completion marker.
+exactlyOnce :: forall a r. Int -> Encoder a r -> Field a
 exactlyOnce tag codec = choice [ alternative "" tag codec identity notNull ]
 
 syncHeaderCodec :: Message SyncHeader
 syncHeaderCodec = message $
-  (\clusterId sender recipient root firstLevel expansion -> { clusterId, sender, recipient, root, firstLevel, expansion })
+  (\clusterId sender recipient root firstLevel -> { clusterId, sender, recipient, root, firstLevel })
     <$> field "cluster_id" _.clusterId (required 1 string)
     <*> field "sender" _.sender (required 2 string)
     <*> field "recipient" _.recipient (required 3 string)
     <*> field "root" _.root (required 4 summaryCodec)
     <*> field "first_level" _.firstLevel (required 5 branchCodec)
-    <*> field "expansion" _.expansion (exactlyOnce 6 syncBranchesCodec)
 
 branchCodec :: Message Branch
 branchCodec = message $
@@ -92,9 +100,13 @@ syncBranchesCodec = message $
     <$> field "branches" _.branches (repeated 1 branchCodec)
     <*> field "speculative" _.speculative (exactlyOnce 2 speculativeCodec)
 
-syncBatchCodec :: Message SyncBatch
-syncBatchCodec = message $
-  (\changes -> { changes }) <$> field "changes" _.changes (repeated 1 changeCodec)
+syncFrameCodec :: Message SyncFrame
+syncFrameCodec = message $
+  (\header expansion changes finished -> { header, expansion, changes, finished })
+    <$> field "header" _.header (optional 1 syncHeaderCodec)
+    <*> field "expansion" _.expansion (exactlyOnce 2 syncBranchesCodec)
+    <*> field "changes" _.changes (repeated 3 changeCodec)
+    <*> field "finished" _.finished (exactlyOnce 4 boolean)
 
 heartbeatCodec :: Message Heartbeat
 heartbeatCodec = message $

@@ -26,8 +26,6 @@ message SyncHeader {
   Summary root = 4;
   // Always present. Leaf and empty roots carry an empty branch.
   Branch first_level = 5;
-  // Always present. The request can speculate below the first level.
-  SyncBranches expansion = 6;
 }
 
 message Branch {
@@ -47,10 +45,16 @@ message SyncBranches {
   BranchGroup speculative = 2;
 }
 
-// Nonempty batches in strictly increasing ID order across the stream.
-// A zero-length frame terminates the stream, even for an empty table.
-message SyncBatch {
-  repeated Change changes = 1;
+// Each length-prefixed TCP payload is one SyncFrame.
+message SyncFrame {
+  // Present only in each peer's first frame.
+  SyncHeader header = 1;
+  // Exactly once, with empty groups when there are no branches to send.
+  SyncBranches expansion = 2;
+  // In strictly increasing ID order across the stream.
+  repeated Change changes = 3;
+  // Explicit even when false. A final batch still needs a persistence acknowledgment.
+  bool finished = 4;
 }
 
 // A UDP probe or its reply. Both can carry pending changes.

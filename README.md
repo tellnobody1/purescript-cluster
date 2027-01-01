@@ -97,10 +97,11 @@ run config = bracket (Cluster.open config) (liftEffect <<< Cluster.close) \clust
    remains a gossip contact after removal so separated peers can reconcile.
    Remove obsolete seeds from configuration when decommissioning them.
 
-**Upgrade all peers together.** Adaptive Merkle expansion changes the TCP
-handshake and branch messages. Peers using the previous wire format cannot
-synchronize over TCP. The UDP heartbeat format, membership storage contract
-and public API are unchanged.
+**Upgrade all peers together.** TCP synchronization now uses one Protobuf
+`SyncFrame` format throughout the exchange. Peers using the old message
+types and zero-length end markers cannot synchronize with upgraded peers.
+The UDP heartbeat format, membership storage contract and public API are
+unchanged.
 
 ## What happens on a tick
 
@@ -149,52 +150,49 @@ change updates only its path to the root. The same records yield the same
 root in any insertion order, including after a restart. Local reachability,
 seed addresses and the UDP queue have no effect on the tree.
 
-1. The initiator captures an immutable view and sends a `SyncHeader` with
-   the cluster ID, sender, recipient, Merkle root and ordered summaries of
-   its children. Empty trees and single records carry an empty first level.
-   The initiator can also send complete levels below those children in
-   `expansion.speculative`, in breadth-first order.
-2. The responder checks every supplied branch against its parent, including
-   branches under matching prefixes. Its header includes its own root and
-   first level. Equal roots skip to the end markers.
-3. Peers walk differing prefixes in ID order. Starting in the response
-   header, each `SyncBranches` message bundles the required proofs for as
-   many comparisons as the peer's verified summaries and frame space allow.
-   Where the sender needs the peer's answer to continue, it can also expand
-   complete levels below the last group of required branches. A matching
-   subtree needs no reply.
-4. Peers send missing records and newer versions in `SyncBatch` messages.
-   A removal wins an equal revision. If live endpoints differ at the same
-   revision, both peers send their version and apply the endpoint tie-break.
-   Large missing subtrees are split into independently verifiable ranges.
-5. Once the walk finishes, the initiator sends a zero-length frame. The
-   responder returns a zero-length frame after processing the exchange.
-   Concurrent changes outside the captured views remain eligible for the
-   next exchange.
+Each TCP frame starts with a four-byte big-endian length followed by a
+`SyncFrame` payload of 1 to 65,536 bytes. The complete exchange has no byte
+limit. The sender pauses when the socket's write buffer fills.
 
-Each header or comparison frame has an **8 KiB speculative budget**.
-It covers the encoded `BranchGroup` in `speculative`, including all branch
-and summary fields. The first level and required proofs count only toward
-the 64 KiB frame limit. Expansion stops before the next complete level
-would exceed either limit. A narrow tree can fit several levels, while a
-wide one can use just the required proofs. The receiver rejects oversized,
-partial, out-of-order or invalid expansions before using them.
+1. Each peer captures an immutable view. Its first frame includes a header
+   with the cluster ID, sender, recipient, root and ordered child summaries.
+   Empty trees and single records carry an empty first level. The initiator
+   can include speculative branches. If the roots match, the responder
+   finishes in its first frame and neither peer needs to save anything.
+2. Peers walk differing prefixes in ID order. Starting with the response
+   header, each frame can carry the proofs for several comparisons. A peer
+   that needs more information can include additional complete levels below
+   its last required group. A matching subtree needs no reply.
+3. As soon as the sender can identify missing or newer records, it includes
+   the resolved batch in the same frame as its header or proofs if it fits.
+   Otherwise it sends the intact batch separately. Peers alternate when
+   both owe work. Large missing subtrees split into independently verifiable
+   ranges. A removal wins an equal revision. If live endpoints differ at
+   the same revision, both peers send their version for the endpoint tie-break.
+4. The receiver validates the proofs, record order, counts, hashes and
+   completion flag together before applying any record in the frame. It
+   compares the records with the latest local membership, atomically saves
+   winning changes, then publishes them and queues them for UDP gossip.
+5. The last frame with work sets `finished` when neither peer owes more
+   comparisons or records. If it contains records, the sender waits for
+   **one persistence acknowledgment**. The receiver sends a frame with
+   `finished = true` and no header, branches or changes only after the
+   batch succeeds. Earlier saves precede the receiver's next reply. A
+   disconnect cannot substitute for an acknowledgment.
 
-If a required group would overflow a frame, it goes into a separate frame.
-Peers alternate when both owe proofs. After a record batch, the initiator
-goes first if both sides need to send branches.
+Each frame has an **8 KiB speculative budget** for the encoded
+`expansion.speculative` group. The first level, required proofs and records
+count only toward the 64 KiB frame limit. Peers add complete levels in
+breadth-first order until the next level would exceed either limit. The
+receiver checks every supplied branch against its parent, including those
+under matching prefixes. A required group that cannot fit moves to a
+separate frame.
 
-For example, changing just `member-09999` among `member-00000` through
-`member-49999` takes seven frames in the test case. Two headers and two
-comparison frames locate the change, followed by one record batch and two
-end markers. Speculation trades extra summary bytes for fewer round trips.
-
-Each frame starts with a four-byte big-endian payload length. Payloads are
-limited to 64 KiB. The complete membership has no byte limit. The sender
-pauses when the socket's write buffer fills. The receiver checks the ID
-order, counts and hashes of all ranges in a batch before comparing the
-records with the latest local membership. It atomically saves only the
-winning changes, then publishes them and queues them for UDP gossip.
+In the 50,000-member test, changing only `member-09999` takes five frames
+when the responder has the newer version. It can include the record with
+the last proof. When the initiator has the newer version, it needs that
+proof to identify the record and sends it separately, for six frames
+total. Both counts include the persistence acknowledgment.
 
 A disconnect, malformed frame or failed save leaves earlier batches committed.
 The next exchange compares the current roots and skips records that already

@@ -4,7 +4,7 @@ import Prelude
 
 import Cluster.Expansion (Known)
 import Cluster.Expansion as Expansion
-import Cluster.Membership (Membership, normalizeChange, validId)
+import Cluster.Membership (Change, Membership, normalizeChange, validId)
 import Cluster.Merkle (Summary, Tree)
 import Cluster.Merkle as Merkle
 import Cluster.Wire as Wire
@@ -13,20 +13,20 @@ import Data.Foldable (all, foldl)
 import Data.List (List(..))
 import Data.List as List
 import Data.Map as Map
-import Data.Maybe (Maybe(..), fromMaybe, maybe)
-import Data.Nullable (toMaybe)
+import Data.Maybe (Maybe(..), fromMaybe, isJust, maybe)
+import Data.Nullable (Nullable, notNull, null, toMaybe)
 import Data.String.CodeUnits as String
 import Data.Tuple (Tuple(..))
 import Effect (Effect)
 import Effect.Aff (Aff, error, throwError)
 import Effect.Class (liftEffect)
-import Proto.Message (Message, encode)
+import Proto.Message (encode)
 import Proto.Uint8Array (Uint8Array)
 import Proto.Uint8Array as Bytes
 
 type Identity = { clusterId :: String, nodeId :: String }
 type Session = { local :: Identity, current :: Effect Tree }
-type Channel = { send :: Uint8Array -> Aff Unit, receive :: Aff Uint8Array }
+type Channel = { send :: Uint8Array -> Aff Unit, receive :: Aff Uint8Array, checkEnd :: Aff Unit }
 
 maxPayload :: Int
 maxPayload = 64 * 1024
@@ -36,10 +36,10 @@ maxPayload = 64 * 1024
 batchSize :: Int
 batchSize = maxPayload / 160
 
-readMessage :: forall a. Channel -> Message a -> Aff a
-readMessage channel codec = do
+readFrame :: Channel -> Aff Wire.SyncFrame
+readFrame channel = do
   bytes <- channel.receive
-  maybe (throwError (error "Malformed cluster sync message")) pure (toMaybe (codec.decode bytes))
+  maybe (throwError (error "Malformed cluster sync frame")) pure (toMaybe (Wire.syncFrameCodec.decode bytes))
 
 type Pair = { here :: Tree, there :: Summary, ours :: Known, theirs :: Known }
 -- Resolved ranges can release the branch proofs while awaiting transfer.
@@ -112,7 +112,16 @@ type Comparison =
   , outgoing :: Array Tree, incoming :: Array Summary
   }
 
-data Step = Done | Records (List Work) (List Work) | Compare Comparison
+type Ranges =
+  { outgoing :: List Tree, incoming :: List Summary
+  , previous :: String, rest :: List Work
+  }
+
+data Step = Done | Records Ranges | Compare Comparison
+
+complete :: Step -> Boolean
+complete Done = true
+complete _ = false
 
 needsLocal :: Pair -> Boolean
 needsLocal { here, there, ours } =
@@ -129,10 +138,17 @@ prepare work =
   let { items, pairs, rest } = window work
       outgoing = map _.here (Array.filter needsLocal pairs)
       incoming = map _.there (Array.filter needsRemote pairs)
-  in if Array.null pairs then Records items rest
+  in if Array.null pairs then Records
+       { outgoing: List.mapMaybe local items, incoming: List.mapMaybe remote items
+       , previous: "", rest
+       }
      else if Array.null outgoing && Array.null incoming then prepare (List.concatMap refine items <> rest)
      else Compare { items, rest, outgoing, incoming }
   where
+  local (Transfer here _) | (Merkle.summary here).count > 0 = Just here
+  local _ = Nothing
+  remote (Transfer _ there) | there.count > 0 = Just there
+  remote _ = Nothing
   refine (Expand pair) = descend pair
   refine transfer = List.singleton transfer
 
@@ -181,21 +197,30 @@ consume state { branches, speculative } = go state branches
     if Array.null after then pure next else go next after
   go _ _ = throwError (error "Unexpected Merkle branches")
 
--- Every resolved window fits one frame in each direction.
-sendRanges :: Channel -> List Tree -> Aff Unit
-sendRanges _ Nil = pure unit
-sendRanges channel trees = do
-  let changes = Array.fromFoldable (List.reverse (foldl flatten Nil trees))
-  encode Wire.syncBatchCodec { changes } >>= channel.send
+-- A resolved window fits a standalone frame in each direction. Preserve
+-- the same persistence boundary when the batch can ride with its proof.
+resume :: Ranges -> Step
+resume ranges
+  | List.null ranges.outgoing && List.null ranges.incoming = prepare ranges.rest
+  | otherwise = Records ranges
+
+records :: List Tree -> Array Change
+records trees = Array.fromFoldable (List.reverse (foldl flatten Nil trees))
   where
   flatten acc tree = case Merkle.entry tree of
     Just entry -> Cons entry acc
     Nothing -> foldl flatten acc (Merkle.children tree)
 
--- Check the announced ranges while streaming, retaining only the right
--- edge of the current subtree. Never publish part of a malformed frame.
-receiveRanges :: Channel -> (Membership -> Effect Unit) -> List Summary -> Aff Unit
-receiveRanges channel apply = pump ""
+-- Retain only the right edge of the subtree under verification. A frame
+-- can end between verified ranges, never in the middle of a range.
+verifyRecords :: Ranges -> Array Change -> Aff { table :: Membership, next :: Step }
+verifyRecords ranges changes = do
+  unless (between 1 batchSize (Array.length changes)) (throwError (error "Invalid sync batch size"))
+  let start = { ranges: ranges.incoming, seen: 0, builder: Merkle.start, previous: ranges.previous, table: Map.empty }
+  case Array.foldRecM insert start changes of
+    Just result | result.seen == 0 ->
+      pure { table: result.table, next: resume (ranges { incoming = result.ranges, previous = result.previous }) }
+    _ -> throwError (error "Invalid Merkle membership batch")
   where
   insert state raw = do
     entry <- normalizeChange raw
@@ -211,56 +236,96 @@ receiveRanges channel apply = pump ""
                  Just { ranges: tail, seen: 0, builder: Merkle.start, previous: entry.id, table }
                else Nothing
       _ -> Nothing
-  pump _ Nil = pure unit
-  pump previous ranges = do
-    { changes } <- readMessage channel Wire.syncBatchCodec
-    unless (between 1 batchSize (Array.length changes)) (throwError (error "Invalid sync batch size"))
-    let start = { ranges, seen: 0, builder: Merkle.start, previous, table: Map.empty }
-    case Array.foldRecM insert start changes of
-      Just next | next.seen == 0 -> do
-        liftEffect (apply next.table)
-        pump next.previous next.ranges
-      _ -> throwError (error "Invalid Merkle membership batch")
 
-walk :: Channel -> Boolean -> (Membership -> Effect Unit) -> Step -> Aff Unit
-walk channel initiator apply = step initiator
+ack :: Wire.SyncFrame
+ack = Wire.emptyFrame { finished = true }
+
+-- A reply can resolve several comparisons and the records they identify.
+-- Size the actual combined frame. If it would overflow, leave the ranges
+-- pending and send only the header or proofs on this turn.
+sendFrame :: Channel -> Nullable Wire.SyncHeader -> Step -> Aff Step
+sendFrame channel header state = do
+  let base = Wire.emptyFrame { header = header }
+  packet <- case state of
+    Compare _ -> do
+      empty <- encode Wire.syncFrameCodec base
+      -- Allow the expansion length prefix to grow from one to three bytes.
+      pack (maxPayload - Bytes.length empty - 2) state
+    _ -> pure { expansion: base.expansion, next: state }
+  let frame = base { expansion = packet.expansion }
+      proofOnly = do
+        when (toMaybe header == Nothing && Array.null packet.expansion.branches)
+          (throwError (error "Sync window exceeds frame limit"))
+        let finished = complete packet.next
+        when finished channel.checkEnd
+        encode Wire.syncFrameCodec (frame { finished = finished }) >>= channel.send
+        pure packet.next
+  case packet.next of
+    Records ranges | not (List.null ranges.outgoing) -> do
+      let next = resume (ranges { outgoing = Nil })
+          finished = complete next
+      bytes <- encode Wire.syncFrameCodec (frame { changes = records ranges.outgoing, finished = finished })
+      if Bytes.length bytes > maxPayload then proofOnly
+      else do
+        -- A reply already buffered before the last write cannot confirm it.
+        when finished channel.checkEnd
+        channel.send bytes
+        when finished do
+          reply <- readFrame channel
+          unless (reply == ack) (throwError (error "Expected persistence acknowledgment"))
+          channel.checkEnd
+        pure next
+    _ -> proofOnly
+
+-- Validate the entire frame, including its completion flag, before
+-- applying any change. The next reply follows a successful synchronous
+-- save. Only the final batch needs a separate acknowledgment.
+acceptFrame :: Channel -> (Membership -> Effect Unit) -> Step -> Wire.SyncFrame -> Aff Step
+acceptFrame channel apply state frame = do
+  let { expansion, changes, finished } = frame
+  afterProof <- if Array.null expansion.branches && Array.null expansion.speculative then pure state
+    else consume state expansion
+  { table, next } <- case afterProof of
+    _ | Array.null changes -> pure { table: Map.empty, next: afterProof }
+    Records ranges -> verifyRecords ranges changes
+    _ -> throwError (error "Unexpected sync records")
+  unless (finished == complete next) (throwError (error "Incorrect sync completion flag"))
+  when finished channel.checkEnd
+  unless (Array.null changes) do
+    liftEffect (apply table)
+    when finished (encode Wire.syncFrameCodec ack >>= channel.send)
+  pure next
+
+-- Both sides compute the same next turn. Alternate when both owe work.
+-- Otherwise the only peer with something to contribute keeps sending.
+walk :: Channel -> (Membership -> Effect Unit) -> Boolean -> Step -> Aff Unit
+walk channel apply = step
   where
   step _ Done = pure unit
-  step _ (Records items rest) = do
-    let send = sendRanges channel (List.mapMaybe outgoing items)
-        receive = receiveRanges channel apply (List.mapMaybe incoming items)
-    if initiator then send *> receive else receive *> send
-    step initiator (prepare rest)
-  -- Alternate when both sides owe proofs. A peer with all the information
-  -- it needs may keep sending, even across a frame boundary.
-  step turn state@(Compare c)
-    | Array.null c.incoming || (turn && not (Array.null c.outgoing)) = do
-        -- Reserve the tag and zero length of the required speculative field.
-        { expansion, next } <- pack (maxPayload - 2) state
-        when (Array.null expansion.branches) (throwError (error "Merkle comparison exceeds frame limit"))
-        encode Wire.syncBranchesCodec expansion >>= channel.send
-        step false next
-    | otherwise = do
-        packet <- readMessage channel Wire.syncBranchesCodec
-        consume state packet >>= step true
-
-  outgoing (Transfer here _) | (Merkle.summary here).count > 0 = Just here
-  outgoing _ = Nothing
-  incoming (Transfer _ there) | there.count > 0 = Just there
-  incoming _ = Nothing
+  step turn state =
+    if sending turn state then sendFrame channel null state >>= step false
+    else do
+      frame <- readFrame channel
+      when (isJust (toMaybe frame.header) || (Array.null frame.expansion.branches && Array.null frame.changes))
+        (throwError (error "Expected a comparison or membership records"))
+      acceptFrame channel apply state frame >>= step true
+  sending turn (Compare c) = Array.null c.incoming || (turn && not (Array.null c.outgoing))
+  sending turn (Records ranges) = List.null ranges.incoming || (turn && not (List.null ranges.outgoing))
+  sending _ Done = false
 
 exchange :: Channel -> Session -> Maybe String -> (Membership -> Effect Unit) -> Aff Unit
 exchange channel { local, current } expected apply = do
-  let advertise tree recipient firstLevel expansion = encode Wire.syncHeaderCodec
+  let advertise tree recipient firstLevel = notNull
         { clusterId: local.clusterId, sender: local.nodeId, recipient
-        , root: Merkle.summary tree, firstLevel, expansion
+        , root: Merkle.summary tree, firstLevel
         }
       receive = do
-        header@{ clusterId, sender, recipient } <- readMessage channel Wire.syncHeaderCodec
-        unless (clusterId == local.clusterId && recipient == local.nodeId && validId sender
-          && sender /= recipient && all (_ == sender) expected) $
-          throwError (error "Invalid cluster sync header")
-        pure header
+        frame <- readFrame channel
+        case toMaybe frame.header of
+          Just header@{ clusterId, sender, recipient }
+            | clusterId == local.clusterId && recipient == local.nodeId && validId sender
+            , sender /= recipient && all (_ == sender) expected -> pure { header, frame }
+          _ -> throwError (error "Invalid cluster sync header")
       start here there ours theirs = prepare (plan { here, there, ours, theirs })
   case expected of
     Just peer -> do
@@ -268,23 +333,19 @@ exchange channel { local, current } expected apply = do
       let first = Expansion.branch tree
       -- Even the widest first level plus 8 KiB fits in a header.
       { known, speculative } <- Expansion.expand Wire.speculativeBudget [ tree ] [ first ]
-      advertise tree peer first { branches: [], speculative } >>= channel.send
-      { root, firstLevel, expansion } <- receive
-      theirs <- Expansion.verify [ root ] [ firstLevel ] []
-      let initial = start tree root known theirs
-      next <- if Array.null expansion.branches && Array.null expansion.speculative then pure initial
-        else consume initial expansion
-      walk channel true apply next
+      encode Wire.syncFrameCodec (Wire.emptyFrame
+        { header = advertise tree peer first, expansion = { branches: [], speculative } }) >>= channel.send
+      { header, frame } <- receive
+      theirs <- Expansion.verify [ header.root ] [ header.firstLevel ] []
+      let initial = start tree header.root known theirs
+      acceptFrame channel apply initial frame >>= walk channel apply true
     Nothing -> do
-      { root, firstLevel, expansion, sender } <- receive
-      unless (Array.null expansion.branches) (throwError (error "Unexpected initial Merkle comparison"))
-      theirs <- Expansion.verify [ root ] [ firstLevel ] expansion.speculative
+      { header, frame } <- receive
+      unless (Array.null frame.expansion.branches && Array.null frame.changes && not frame.finished)
+        (throwError (error "Unexpected initial sync contents"))
+      theirs <- Expansion.verify [ header.root ] [ header.firstLevel ] frame.expansion.speculative
       tree <- liftEffect current
       let first = Expansion.branch tree
-          header = advertise tree sender first
           ours = Map.singleton (Merkle.summary tree).prefix first.children
-      empty <- header { branches: [], speculative: [] }
-      -- The nested expansion's length can grow from one to three bytes.
-      packet <- pack (maxPayload - Bytes.length empty - 2) (start tree root ours theirs)
-      header packet.expansion >>= channel.send
-      walk channel false apply packet.next
+          initial = start tree header.root ours theirs
+      sendFrame channel (advertise tree header.sender first) initial >>= walk channel apply false

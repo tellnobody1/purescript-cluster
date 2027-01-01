@@ -9,11 +9,11 @@ import Data.Either (Either(..), either)
 import Data.Foldable (traverse_)
 import Data.Map (Map)
 import Data.Map as Map
-import Data.Maybe (Maybe(..), isJust)
+import Data.Maybe (Maybe(..))
 import Data.Nullable (Nullable, toMaybe)
 import Effect (Effect)
 import Effect.AVar as Signal
-import Effect.Aff (Aff, bracket, effectCanceler, makeAff, runAff_, throwError)
+import Effect.Aff (Aff, effectCanceler, generalBracket, makeAff, runAff_, throwError)
 import Effect.Aff.AVar as AVar
 import Effect.Class (liftEffect)
 import Effect.Exception (Error, catchException, error, throw)
@@ -70,23 +70,16 @@ transfer socket peer release context applyBatch = do
           Nothing -> AVar.take readable *> exact n
           Just bytes | Bytes.length bytes == n -> pure bytes
           _ -> throwError ended
-      lengthOfFrame = exact 4 >>= liftEffect <<< Frame.size
-      receive = do
-        size <- lengthOfFrame
-        when (size == 0) (throwError ended)
-        exact size
+      receive = exact 4 >>= liftEffect <<< Frame.size >>= exact
       send payload = do
         liftEffect do
           ensureOpen
           accepted <- Frame.encode payload >>= write socket
-          if not accepted then onDrain socket ready
-          else if isJust payload then defer ready
-          else ready
+          if accepted then defer ready else onDrain socket ready
         AVar.take writable
-      expectEnd = do
-        n <- lengthOfFrame
+      checkEnd = do
         trailing <- liftEffect (buffered socket)
-        unless (n == 0 && trailing == 0) (throwError (error "Unexpected data at end of sync"))
+        unless (trailing == 0) (throwError (error "Unexpected data at end of sync"))
   liftEffect do
     onError socket (mkEffectFn1 failed)
     deadline <- after 120000 expire
@@ -99,9 +92,7 @@ transfer socket peer release context applyBatch = do
     Just target -> do
       liftEffect (connect socket target.host target.port ready)
       AVar.take writable
-  Sync.exchange { send: send <<< Just, receive } context (_.id <$> peer) applyBatch
-  -- The initiator waits for confirmation that the peer committed its last batch.
-  if isJust peer then send Nothing *> expectEnd else expectEnd *> send Nothing
+  Sync.exchange { send, receive, checkEnd } context (_.id <$> peer) applyBatch
 
 newtype Listener = Listener { server :: Server, active :: Ref (Map Int Socket) }
 
@@ -134,6 +125,8 @@ listen host number context applyBatch = makeAff \done -> do
   pure (effectCanceler (close listener))
 
 request :: Node -> Sync.Session -> (Membership -> Effect Unit) -> Aff Unit
-request peer context applyBatch =
-  bracket (liftEffect newSocket) (liftEffect <<< destroy) \socket ->
-    transfer socket (Just peer) (pure unit) context applyBatch
+-- Either side may send the final acknowledgment. Flush it on success.
+request peer context applyBatch = generalBracket (liftEffect newSocket)
+  { killed: \_ -> liftEffect <<< destroy, failed: \_ -> liftEffect <<< destroy
+  , completed: \_ -> liftEffect <<< finish
+  } \socket -> transfer socket (Just peer) (pure unit) context applyBatch
