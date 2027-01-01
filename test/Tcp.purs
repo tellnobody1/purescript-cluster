@@ -61,7 +61,7 @@ verify = do
   let header msg = encode Wire.syncHeaderCodec msg >>= liftEffect <<< Frame.encode <<< Just
       batch changes = encode Wire.syncBatchCodec { changes } >>= liftEffect <<< Frame.encode <<< Just
       level node = { children: map Merkle.summary (Merkle.children node) }
-      expand node = encode Wire.syncBranchesCodec { branches: [ level node ] }
+      expand current next = encode Wire.syncBranchesCodec { current: map level current, next: map level next }
         >>= liftEffect <<< Frame.encode <<< Just
       a = { id: "a", host: "", port: 0, revision: 2.0, removed: true }
       b = { id: "b", host, port: 7946, revision: 1.0, removed: false }
@@ -74,14 +74,14 @@ verify = do
       client = Merkle.insert c tree
       describe node =
         { clusterId: "test", sender: "client", recipient: "server"
-        , root: Merkle.summary node, firstLevel: level node
+        , root: Merkle.summary node, firstLevel: level node, next: []
         }
       request = describe client
       root = request.root
       children = request.firstLevel.children
       serverId = { clusterId: request.clusterId, nodeId: request.recipient }
       clientId = { clusterId: request.clusterId, nodeId: request.sender }
-      response local = header ((describe local) { sender = "server", recipient = "client" })
+      response node next = header ((describe node) { sender = "server", recipient = "client", next = map level next })
   start <- header request
   first <- batch [ a ]
   second <- batch [ b ]
@@ -96,14 +96,17 @@ verify = do
         liftEffect (Ref.write [] calls)
   bracket (Tcp.listen host 0 session handle) (liftEffect <<< Tcp.close) \server -> do
     port <- liftEffect (Tcp.port server)
-    let reject frames sendFin expected = do
-          answer <- liftEffect (Ref.read local) >>= response
+    let rejectAfter answer frames sendFin expected = do
           reply <- raw port [ Bytes.concatAll frames ] sendFin
           -- A reset can preempt the handshake. Rejected streams must
           -- never receive batches or a completion marker.
           unless (Bytes.length reply == 0 || reply == answer) $
             throwError (error "Invalid stream received an unexpected response")
           expectBatches expected
+        reject frames sendFin expected = do
+          node <- liftEffect (Ref.read local)
+          answer <- response node []
+          rejectAfter answer frames sendFin expected
         rejectHeader wrong = do
           bad <- header wrong
           reply <- raw port [ Bytes.concatAll [ bad, first, finish ] ] false
@@ -133,13 +136,14 @@ verify = do
          , request { firstLevel = { children: [] } }
          , request { firstLevel = { children: Array.drop 1 children } }
          , request { firstLevel = { children: Array.reverse children } }
+         , request { next = [ level tree ] }
          , request { root = Merkle.summary shared }
          , request { root = Merkle.summary Merkle.empty }
          ] rejectHeader
 
     -- The first two writes split the header length and payload. The final
     -- write also contains two complete batches and the end marker.
-    answer <- response shared
+    answer <- response shared []
     let stream = Bytes.concatAll [ start, first, second, finish ]
     reply <- raw port
       [ Bytes.slice stream 0 1, Bytes.slice stream 1 6, Bytes.slice stream 6 (Bytes.length stream) ] false
@@ -156,29 +160,31 @@ verify = do
     let changed = Merkle.insert moved tree
     liftEffect (Ref.write changed local)
     third <- batch [ c ]
-    changedHeader <- response changed
+    changedHeader <- response changed []
     direct <- raw port [ Bytes.concatAll [ start, third, finish ] ] false
     unless (direct == Bytes.concatAll [ changedHeader, movedBatch, finish ]) $
       throwError (error "Expected a record batch directly after the TCP header")
     expectBatches [ Map.singleton c.id c ]
 
-    -- A disagreement below B still needs one verified expansion.
+    -- The server includes B's children in its header. Receiving the
+    -- client's branch should lead straight to the winning record.
     let child = b { id = "b2" }
         oldB = Merkle.insert child (Merkle.insert b Merkle.empty)
         newB = Merkle.insert moved oldB
         nested = Merkle.insert a newB
     liftEffect (Ref.write nested local)
     nestedStart <- header (describe (Merkle.insert a oldB))
-    nestedAnswer <- response nested
-    oldBranch <- expand oldB
-    newBranch <- expand newB
-    reject [ nestedStart, newBranch, finish ] false []
-    extra <- encode Wire.syncBranchesCodec { branches: [ level oldB, level oldB ] }
-      >>= liftEffect <<< Frame.encode <<< Just
-    reject [ nestedStart, extra, finish ] false []
+    nestedAnswer <- response nested [ newB ]
+    oldBranch <- expand [ oldB ] []
+    newBranch <- expand [ newB ] []
+    extra <- expand [ oldB, oldB ] []
+    missingCurrent <- expand [] [ oldB ]
+    unsolicited <- expand [ oldB ] [ oldB ]
+    for_ [ newBranch, extra, missingCurrent, unsolicited ] \bad ->
+      rejectAfter nestedAnswer [ nestedStart, bad, finish ] false []
     deep <- raw port [ Bytes.concatAll [ nestedStart, oldBranch, finish ] ] false
-    unless (deep == Bytes.concatAll [ nestedAnswer, newBranch, movedBatch, finish ]) $
-      throwError (error "Expected just the deeper branch after the TCP header")
+    unless (deep == Bytes.concatAll [ nestedAnswer, movedBatch, finish ]) $
+      throwError (error "Expected the deeper branch in the TCP header")
     expectBatches []
 
     -- The client's root is B, while the server has B one level down.
@@ -186,17 +192,41 @@ verify = do
     narrow <- header (describe oldB)
     both <- batch [ a, moved ]
     wider <- raw port [ Bytes.concatAll [ narrow, finish ] ] false
-    unless (wider == Bytes.concatAll [ nestedAnswer, newBranch, both, finish ]) $
+    unless (wider == Bytes.concatAll [ nestedAnswer, both, finish ]) $
       throwError (error "Did not reuse the client's first level after aligning prefixes")
     expectBatches []
 
     liftEffect (Ref.write oldB local)
     wide <- header (describe nested)
-    narrowAnswer <- response oldB
+    narrowAnswer <- response oldB []
     narrower <- raw port [ Bytes.concatAll [ wide, newBranch, both, finish ] ] false
     unless (narrower == Bytes.concatAll [ narrowAnswer, finish ]) $
       throwError (error "Repeated the server's first level after aligning prefixes")
     expectBatches [ Map.insert moved.id moved onlyA ]
+
+    -- The next difference is under B2. The client confirms B and sends
+    -- B2 in the same frame. The server verifies both before replying.
+    let grandchild = b { id = "b21" }
+        movedChild = moved { id = "b2" }
+        oldB2 = Merkle.insert grandchild (Merkle.insert child Merkle.empty)
+        newB2 = Merkle.insert movedChild oldB2
+        oldParent = Merkle.insert b oldB2
+        newParent = Merkle.insert b newB2
+        deeper = Merkle.insert a newParent
+    liftEffect (Ref.write deeper local)
+    deeperStart <- header (describe (Merkle.insert a oldParent))
+    deeperAnswer <- response deeper [ newParent ]
+    forged <- expand [ oldParent ] [ newB2 ]
+    duplicate <- expand [ oldParent ] [ oldB2, oldB2 ]
+    for_ [ forged, duplicate ] \bad ->
+      rejectAfter deeperAnswer [ deeperStart, bad, finish ] false []
+    paired <- expand [ oldParent ] [ oldB2 ]
+    lastBranch <- expand [ newB2 ] []
+    lastBatch <- batch [ movedChild ]
+    pipelined <- raw port [ Bytes.concatAll [ deeperStart, paired, finish ] ] false
+    unless (pipelined == Bytes.concatAll [ deeperAnswer, lastBranch, lastBatch, finish ]) $
+      throwError (error "Unexpected pipelined branch exchange")
+    expectBatches []
 
     -- With no shared leaf the two rows form one range. Neither half
     -- can be applied independently of the advertised subtree digest.
@@ -220,6 +250,8 @@ verify = do
     exchange (Merkle.insert a (Merkle.insert moved Merkle.empty)) [] []
     liftEffect (Ref.write tree local)
     exchange changed [ onlyMoved ] []
+    liftEffect (Ref.write deeper local)
+    exchange (Merkle.insert a oldParent) [] [ Map.singleton movedChild.id movedChild ]
 
     -- Each terminal ID is present only on the client, one extension
     -- only on the server and a second extension on both. Interleaved

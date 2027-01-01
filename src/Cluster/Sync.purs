@@ -20,6 +20,7 @@ import Effect.Aff (Aff, error, throwError)
 import Effect.Class (liftEffect)
 import Proto.Message (Message, encode)
 import Proto.Uint8Array (Uint8Array)
+import Proto.Uint8Array as Bytes
 
 type Identity = { clusterId :: String, nodeId :: String }
 type Session = { local :: Identity, current :: Effect Tree }
@@ -104,42 +105,68 @@ window = take batchSize Nil Nil
 branch :: Tree -> Wire.Branch
 branch tree = { children: map Merkle.summary (Merkle.children tree) }
 
--- Compressed root prefixes can differ. One side may need the other's
--- first level several steps later. Only deeper branches go on the wire.
-expand :: Channel -> Boolean -> Roots -> List Work -> Array Pair -> Aff (List Work)
-expand channel initiator roots items pairs = do
-  let describe { here, there }
-        | covers (Merkle.summary here) there && Merkle.summary here /= roots.local = Just (branch here)
-        | otherwise = Nothing
-      known { here, there }
-        | not (covers there (Merkle.summary here)) = Just []
-        | there == roots.remote = Just roots.firstLevel.children
-        | otherwise = Nothing
-      outgoing = Array.mapMaybe describe pairs
-      expected = Array.length (Array.filter (isNothing <<< known) pairs)
-      send = unless (Array.null outgoing) $
-        encode Wire.syncBranchesCodec { branches: outgoing } >>= channel.send
-      -- Consume exactly one branch per unresolved expansion, in ID order.
-      refine Nil Nil = Just Nil
-      refine (Cons (Expand pair) rest) remote = case known pair of
-        Just children -> next children remote
-        Nothing -> case remote of
-          Cons { children } tail | Merkle.verify pair.there children -> next children tail
-          _ -> Nothing
-        where
-        next children tail = (descend pair children <> _) <$> refine rest tail
-      refine (Cons task@(Transfer _) rest) remote = Cons task <$> refine rest remote
-      refine _ _ = Nothing
-  when initiator send
-  { branches } <- if expected == 0
-    then pure { branches: [] }
-    else readMessage channel Wire.syncBranchesCodec
-  unless (Array.length branches == expected) (throwError (error "Unexpected branch count"))
-  case refine items (List.fromFoldable branches) of
-    Nothing -> throwError (error "Invalid Merkle branch")
-    Just next -> do
-      unless initiator send
-      pure next
+-- A comparison stops precisely where the peer's proofs are needed.
+-- Once they are verified, the next window can be planned before replying.
+type Group = Array Wire.Branch
+data Step
+  = Done
+  | Records (List Work) (List Work)
+  | Compare { outgoing :: Group, expected :: Int, advance :: Group -> Aff Step }
+
+prepare :: Roots -> List Work -> Aff Step
+prepare _ Nil = pure Done
+prepare roots work = do
+  let { items, pairs, rest } = window work
+  if Array.null pairs then pure (Records items rest)
+  else do
+    let outgoing = Array.mapMaybe describe pairs
+        expected = Array.length (Array.filter (isNothing <<< known) pairs)
+        advance branches = do
+          unless (Array.length branches == expected) (throwError (error "Unexpected branch count"))
+          case refine items (List.fromFoldable branches) of
+            Nothing -> throwError (error "Invalid Merkle branch")
+            Just next -> prepare roots (next <> rest)
+    if Array.null outgoing && expected == 0 then advance []
+    else pure (Compare { outgoing, expected, advance })
+  where
+  -- Compressed roots can align at different depths. Reuse either header's
+  -- children even if the other peer has already descended several times.
+  describe { here, there }
+    | covers (Merkle.summary here) there && Merkle.summary here /= roots.local = Just (branch here)
+    | otherwise = Nothing
+  known { here, there }
+    | not (covers there (Merkle.summary here)) = Just []
+    | there == roots.remote = Just roots.firstLevel.children
+    | otherwise = Nothing
+  refine Nil Nil = Just Nil
+  refine (Cons (Expand pair) rest) remote = case known pair of
+    Just children -> next children remote
+    Nothing -> case remote of
+      Cons { children } tail | Merkle.verify pair.there children -> next children tail
+      _ -> Nothing
+    where
+    next children tail = (descend pair children <> _) <$> refine rest tail
+  refine (Cons task@(Transfer _) rest) remote = Cons task <$> refine rest remote
+  refine _ _ = Nothing
+
+-- At most one group crosses a window boundary. Both peers know whose
+-- group was included from the nonempty next field of the previous frame.
+data Pipeline = Ready | Sent | Received Group
+
+received :: Group -> Pipeline
+received [] = Ready
+received branches = Received branches
+
+-- Size the actual encoding. Wide groups that do not fit together
+-- restart the normal send order at the next window.
+reply :: Channel -> (Group -> Aff Uint8Array) -> Step -> Aff Pipeline
+reply channel packet next = do
+  let extra = case next of
+        Compare { outgoing } -> outgoing
+        _ -> []
+  bytes <- packet extra
+  if Bytes.length bytes > maxPayload then (packet [] >>= channel.send) $> Ready
+  else channel.send bytes $> (if Array.null extra then Ready else Sent)
 
 -- Every resolved window fits one frame in each direction.
 sendRanges :: Channel -> List Tree -> Aff Unit
@@ -182,21 +209,45 @@ receiveRanges channel apply = pump ""
         pump next.previous next.ranges
       _ -> throwError (error "Invalid Merkle membership batch")
 
-walk :: Channel -> Boolean -> (Membership -> Effect Unit) -> Tree -> Wire.SyncHeader -> Aff Unit
-walk channel initiator apply tree header = step (plan { here: tree, there: header.root })
+walk :: Channel -> Boolean -> (Membership -> Effect Unit) -> Roots -> Pipeline -> Step -> Aff Unit
+walk channel initiator apply roots = step
   where
-  roots = { local: Merkle.summary tree, remote: header.root, firstLevel: header.firstLevel }
-  step Nil = pure unit
-  step work = do
-    let { items, pairs, rest } = window work
-    if Array.null pairs then do
-      let send = sendRanges channel (List.mapMaybe outgoing items)
-          receive = receiveRanges channel apply (List.mapMaybe incoming items)
-      if initiator then send *> receive else receive *> send
-      step rest
-    else do
-      refined <- expand channel initiator roots items pairs
-      step (refined <> rest)
+  step Ready Done = pure unit
+  step Ready (Records items rest) = do
+    let send = sendRanges channel (List.mapMaybe outgoing items)
+        receive = receiveRanges channel apply (List.mapMaybe incoming items)
+    if initiator then send *> receive else receive *> send
+    prepare roots rest >>= step Ready
+  step phase (Compare comparison) = do
+    let current = comparison.outgoing
+        packet next = encode Wire.syncBranchesCodec { current, next }
+        -- Our group was sent first. A reply may start the next comparison.
+        await = if comparison.expected == 0 then comparison.advance [] >>= step Ready
+          else do
+            msg <- readMessage channel Wire.syncBranchesCodec
+            next <- comparison.advance msg.current
+            step (received msg.next) next
+        -- Their group arrived first. Verify it before including any
+        -- children from the next differences in our response.
+        respond branches = do
+          next <- comparison.advance branches
+          state <- if Array.null current then pure Ready else reply channel packet next
+          step state next
+    case phase of
+      Sent -> await
+      Received branches -> respond branches
+      -- After a record batch or a full frame, the initiator goes first
+      -- unless only one side needs to send a group.
+      Ready
+        | Array.null current -> await
+        | comparison.expected == 0 -> respond []
+        | initiator -> (packet [] >>= channel.send) *> await
+        | otherwise -> do
+            msg <- readMessage channel Wire.syncBranchesCodec
+            unless (Array.null msg.next) (throwError (error "Premature Merkle branches"))
+            respond msg.current
+  step _ _ = throwError (error "Unexpected Merkle branches before records or completion")
+
   outgoing (Transfer { here }) | (Merkle.summary here).count > 0 = Just here
   outgoing _ = Nothing
   incoming (Transfer { there }) | there.count > 0 = Just there
@@ -204,13 +255,10 @@ walk channel initiator apply tree header = step (plan { here: tree, there: heade
 
 exchange :: Channel -> Session -> Maybe String -> (Membership -> Effect Unit) -> Aff Unit
 exchange channel { local, current } expected apply = do
-  let advertise recipient = do
-        tree <- liftEffect current
-        encode Wire.syncHeaderCodec
-          { clusterId: local.clusterId, sender: local.nodeId, recipient
-          , root: Merkle.summary tree, firstLevel: branch tree
-          } >>= channel.send
-        pure tree
+  let advertise tree recipient next = encode Wire.syncHeaderCodec
+        { clusterId: local.clusterId, sender: local.nodeId, recipient
+        , root: Merkle.summary tree, firstLevel: branch tree, next
+        }
       receive = do
         header@{ clusterId, sender, recipient, root, firstLevel } <- readMessage channel Wire.syncHeaderCodec
         let valid = if root.count > 1 then Merkle.verify root firstLevel.children
@@ -219,12 +267,20 @@ exchange channel { local, current } expected apply = do
           && sender /= recipient && all (_ == sender) expected && valid) $
           throwError (error "Invalid cluster sync header")
         pure header
+      start tree header initiator = do
+        let roots = { local: Merkle.summary tree, remote: header.root, firstLevel: header.firstLevel }
+        first <- prepare roots (plan { here: tree, there: header.root })
+        phase <- if initiator then pure (received header.next)
+          else reply channel (advertise tree header.sender) first
+        walk channel initiator apply roots phase first
   case expected of
     Just peer -> do
-      tree <- advertise peer
+      tree <- liftEffect current
+      advertise tree peer [] >>= channel.send
       header <- receive
-      walk channel true apply tree header
+      start tree header true
     Nothing -> do
       header <- receive
-      tree <- advertise header.sender
-      walk channel false apply tree header
+      unless (Array.null header.next) (throwError (error "Unexpected branches in initial Merkle header"))
+      tree <- liftEffect current
+      start tree header false

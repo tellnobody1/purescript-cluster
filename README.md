@@ -97,9 +97,9 @@ run config = bracket (Cluster.open config) (liftEffect <<< Cluster.close) \clust
    remains a gossip contact after removal so separated peers can reconcile.
    Remove obsolete seeds from configuration when decommissioning them.
 
-**Upgrade all peers together.** The TCP handshake now requires the first
-level of the Merkle tree. The UDP heartbeat format, membership storage
-contract and public API are unchanged.
+**Upgrade all peers together.** Pipelining changes the TCP handshake and
+branch messages. The UDP heartbeat format, membership storage contract and
+public API are unchanged.
 
 ## What happens on a tick
 
@@ -148,26 +148,34 @@ change updates only its path to the root. The same records yield the same
 root in any insertion order, including after a restart. Local reachability,
 seed addresses and the UDP queue have no effect on the tree.
 
-1. Each peer captures an immutable view and sends one `SyncHeader` with the
-   cluster ID, sender, recipient, root summary and ordered summaries of the
-   root's children. Empty trees and single records carry an explicit empty
-   first level. Each peer verifies the first level against the advertised
-   root before using it. Equal roots skip to the end markers.
-2. Peers walk differing prefixes in ID order. The header supplies the first
-   comparison, saving a round trip when both roots need expansion. It can
-   carry up to 66 child summaries even if the trees have converged since
-   the UDP check. Peers send `SyncBranches` only for deeper comparisons,
-   verify each branch against its parent and skip matching subtrees.
-   A missing subtree can travel as one unit if it fits a batch. Larger
-   subtrees are split into independently verifiable ranges.
-3. Peers send missing records and newer versions in `SyncBatch` messages.
+1. The initiator captures an immutable view and sends a `SyncHeader` with
+   the cluster ID, sender, recipient, Merkle root and ordered summaries of
+   its children. Empty trees and single records carry an empty first level.
+   The initiator leaves the required `next` group empty.
+2. The responder verifies those children against the root and compares them
+   with its own immutable view. Its header includes its root and children,
+   plus the next group of branches needed for the differing prefixes.
+   Equal roots skip to the end markers.
+3. Peers walk differing prefixes in ID order. Each `SyncBranches` reply
+   answers the current comparison and can start the next one. The receiver
+   verifies the `current` group against its parents, identifies the next
+   differences and verifies the `next` group against those differences.
+   Peers can compare multiple levels per round trip while skipping the
+   children of matching branches.
+4. Peers send missing records and newer versions in `SyncBatch` messages.
    A removal wins an equal revision. If live endpoints differ at the same
    revision, both peers send their version and apply the endpoint tie-break.
-   The peers group nearby comparisons and transfers to reduce round trips.
-4. Once the walk finishes, the initiator sends a zero-length frame. The
+   Large missing subtrees are split into independently verifiable ranges.
+5. Once the walk finishes, the initiator sends a zero-length frame. The
    responder returns a zero-length frame after processing the exchange.
    Concurrent changes outside the captured views remain eligible for the
    next exchange.
+
+The pipeline carries at most one comparison ahead. If combining two groups
+would exceed the frame limit, the sender leaves `next` empty and the peers
+exchange that group separately. A record batch also ends the pipeline.
+After a batch or a split, the initiator sends first when both sides have
+branches to send.
 
 Each frame starts with a four-byte big-endian payload length. Payloads are
 limited to 64 KiB. The complete membership has no byte limit. The sender

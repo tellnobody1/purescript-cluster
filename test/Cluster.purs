@@ -29,6 +29,7 @@ import Proto.Uint8Array (Uint8Array)
 import Proto.Uint8Array as Bytes
 import Test.Cluster.Gossip as Gossip
 import Test.Cluster.Loopback as Loopback
+import Test.Cluster.Pipeline as Pipeline
 import Test.Cluster.RootCheck as RootCheck
 import Test.Cluster.Store (store)
 import Test.Cluster.Tcp as Tcp
@@ -52,9 +53,10 @@ wire header batch heartbeat branches rootAck = do
   let a = { id: "a", host: "127.0.0.1", port: 7946, revision: 1.0, removed: false }
       b = { id: "b", host: "", port: 0, revision: 4294967295.0, removed: true }
       digest n = Bytes.fromArray (Array.replicate 32 n)
+      level tree = { children: map Merkle.summary (Merkle.children tree) }
       syncHeader tree =
         { clusterId: "test", sender: "a", recipient: "b", root: Merkle.summary tree
-        , firstLevel: { children: map Merkle.summary (Merkle.children tree) }
+        , firstLevel: level tree, next: []
         }
       leaf = Merkle.insert a Merkle.empty
   fixture Wire.syncHeaderCodec (syncHeader (Merkle.insert b leaf)) header
@@ -67,19 +69,35 @@ wire header batch heartbeat branches rootAck = do
   check (Array.length full.firstLevel.children == 66 && Bytes.length fullBytes <= Sync.maxPayload
     && toMaybe (Wire.syncHeaderCodec.decode fullBytes) == Just full)
     "Maximum first level did not fit in a single TCP header"
-  -- An empty first_level still occupies a field tag and zero length.
+  -- Empty groups still occupy a field tag and zero length.
   for_ [ Merkle.empty, leaf ] \tree -> do
     let value = syncHeader tree
     bytes <- encode Wire.syncHeaderCodec value
-    let omitted = Bytes.slice bytes 0 (Bytes.length bytes - 2)
-    check (bytes == Bytes.concatAll [ omitted, Bytes.fromArray [ 42, 0 ] ]
+    let base = Bytes.slice bytes 0 (Bytes.length bytes - 4)
+        firstLevel = Bytes.fromArray [ 42, 0 ]
+        next = Bytes.fromArray [ 50, 0 ]
+    check (bytes == Bytes.concatAll [ base, firstLevel, next ]
       && toMaybe (Wire.syncHeaderCodec.decode bytes) == Just value
-      && toMaybe (Wire.syncHeaderCodec.decode omitted) == Nothing) "Incorrect first_level presence"
-  fixture Wire.syncBranchesCodec
-    { branches: [ { children:
-        [ { prefix: "a", digest: digest 65, count: 1, revision: 1.0, removed: false }
-        , { prefix: "b", digest: digest 66, count: 1, revision: 4294967295.0, removed: true }
-        ] } ] } branches
+      && toMaybe (Wire.syncHeaderCodec.decode (Bytes.concatAll [ base, firstLevel ])) == Nothing
+      && toMaybe (Wire.syncHeaderCodec.decode (Bytes.concatAll [ base, next ])) == Nothing)
+      "Incorrect sync header field presence"
+  let child = Merkle.insert (a { id = "aa" }) leaf
+      parent = Merkle.insert b child
+      current = [ level parent ]
+      next = [ level child ]
+      reply = (syncHeader parent) { next = next }
+      single = { current, next: [] }
+  fixture Wire.syncBranchesCodec { current, next } branches
+  replyBytes <- encode Wire.syncHeaderCodec reply
+  check (toMaybe (Wire.syncHeaderCodec.decode replyBytes) == Just reply) "Lost the header's next comparison"
+  singleBytes <- encode Wire.syncBranchesCodec single
+  let noNext = Bytes.slice singleBytes 0 (Bytes.length singleBytes - 2)
+      noCurrent = Bytes.fromArray [ 18, 0 ]
+  check (singleBytes == Bytes.concatAll [ noNext, noCurrent ]
+    && toMaybe (Wire.syncBranchesCodec.decode singleBytes) == Just single
+    && toMaybe (Wire.syncBranchesCodec.decode noNext) == Nothing
+    && toMaybe (Wire.syncBranchesCodec.decode noCurrent) == Nothing)
+    "Incorrect branch group presence"
   fixture Wire.syncBatchCodec { changes: [ a, b ] } batch
   let probe = { clusterId: "test", sender: "a", recipient: "b", nonce: "00000000-0000-4000-8000-000000000001"
               , kind: Wire.Probe false, changes: [ b ] }
@@ -239,6 +257,7 @@ verify header batch heartbeat branches rootAck = fromAff do
     Gossip.verify
   persistence
   Tcp.verify
+  Pipeline.verify
   RootCheck.verify
   Loopback.verify
   liftEffect $ log "Cluster passed Protobuf, convergence, persistence, UDP gossip and Merkle TCP checks"

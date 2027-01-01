@@ -1,16 +1,36 @@
-branches {
-  children {
-    prefix: "a"
-    digest: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
-    count: 1
-    revision: 1
-    removed: false
+current {
+  branches {
+    children {
+      prefix: "a"
+      digest: "\x1f\xad\x11\x54\xe1\x34\x2d\x47\x0d\x86\xc5\x59\x1c\x22\x5e\x1e\x3a\x8b\x49\xfd\x6c\xc3\xee\x6a\x0f\x05\xda\x2e\xff\x3e\x5e\x2e"
+      count: 2
+      revision: 0
+      removed: false
+    }
+    children {
+      prefix: "b"
+      digest: "\xe2\x82\xce\x03\x20\x7d\xac\xd8\xc7\x58\xbe\x61\xde\x01\x03\x79\x4b\x72\x1a\x08\x9e\x3c\x06\xba\xac\x2d\x75\xa7\x21\xe7\xdb\x4c"
+      count: 1
+      revision: 4294967295
+      removed: true
+    }
   }
-  children {
-    prefix: "b"
-    digest: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
-    count: 1
-    revision: 4294967295
-    removed: true
+}
+next {
+  branches {
+    children {
+      prefix: "a"
+      digest: "\x25\xb6\xd1\x16\xa8\x5d\xdc\x6a\x47\xb8\x3a\x6d\x03\xe1\x40\x52\x8b\xe4\xea\xb4\x14\xd4\x33\x05\xea\x3c\xb8\x0b\x3d\x95\xcf\x89"
+      count: 1
+      revision: 1
+      removed: false
+    }
+    children {
+      prefix: "aa"
+      digest: "\x0f\xa9\xaa\x47\xa5\xda\x37\x1f\xda\x65\x46\xf9\x23\x5d\xd7\x17\x3e\x56\x22\xca\xf8\x98\xe9\xa4\xf7\x13\x7a\xdc\xc5\x68\x20\xda"
+      count: 1
+      revision: 1
+      removed: false
+    }
   }
 }
