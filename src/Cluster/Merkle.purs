@@ -1,5 +1,5 @@
 module Cluster.Merkle
-  ( Tree, Summary, empty, insert, summary, children, entry, edge, valid, verify
+  ( Tree, Summary, empty, insert, summary, children, entry, leaf, edge, valid, verify
   , Builder, start, appendEntry, finish
   ) where
 

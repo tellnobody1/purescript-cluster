@@ -82,8 +82,8 @@ expectHealth from id expected = do
   check (any (\m -> m.id == id && m.reachability == expected) members)
     ("Unexpected reachability from " <> from.node.id <> " to " <> id)
 
--- Count records on the wire. Checking saves alone would also pass if
--- every exchange transferred the entire table.
+-- Check the records selected for application before the storage merge.
+-- Matching inline candidates must never reach this callback.
 expectRecords :: Peer -> Replica -> Array Cluster.Change -> Aff Unit
 expectRecords server reader expected = do
   batches <- liftEffect (Ref.new [])
@@ -293,7 +293,7 @@ failedResponse = withPeer (config "b" []) \seed -> do
     prefix <- Array.concat <$> liftEffect saved.writes
     check (not (Array.null prefix) && prefix == Array.take (Array.length prefix) records)
       "Lost the prefix committed before the failed save"
-    -- After a restart the committed prefix must be skipped on the wire.
+    -- After a restart the committed prefix must not be applied again.
     persisted <- Array.fromFoldable <$> liftEffect saved.rows
     restarted <- liftEffect $ replica "a" persisted
     expectRecords b restarted (Array.drop (Array.length prefix) records)

@@ -97,11 +97,10 @@ run config = bracket (Cluster.open config) (liftEffect <<< Cluster.close) \clust
    remains a gossip contact after removal so separated peers can reconcile.
    Remove obsolete seeds from configuration when decommissioning them.
 
-**Upgrade all peers together.** TCP synchronization now uses one Protobuf
-`SyncFrame` format throughout the exchange. Peers using the old message
-types and zero-length end markers cannot synchronize with upgraded peers.
-The UDP heartbeat format, membership storage contract and public API are
-unchanged.
+**Upgrade all peers together.** Inline leaf records change the Protobuf
+encoding of Merkle branches. TCP synchronization requires the new format
+on both peers. The UDP heartbeat, membership storage contract and public
+API are unchanged.
 
 ## What happens on a tick
 
@@ -163,36 +162,45 @@ limit. The sender pauses when the socket's write buffer fills.
    header, each frame can carry the proofs for several comparisons. A peer
    that needs more information can include additional complete levels below
    its last required group. A matching subtree needs no reply.
-3. As soon as the sender can identify missing or newer records, it includes
-   the resolved batch in the same frame as its header or proofs if it fits.
-   Otherwise it sends the intact batch separately. Peers alternate when
-   both owe work. Large missing subtrees split into independently verifiable
-   ranges. A removal wins an equal revision. If live endpoints differ at
-   the same revision, both peers send their version for the endpoint tie-break.
-4. The receiver validates the proofs, record order, counts, hashes and
-   completion flag together before applying any record in the frame. It
-   compares the records with the latest local membership, atomically saves
-   winning changes, then publishes them and queues them for UDP gossip.
-5. The last frame with work sets `finished` when neither peer owes more
-   comparisons or records. If it contains records, the sender waits for
-   **one persistence acknowledgment**. The receiver sends a frame with
-   `finished = true` and no header, branches or changes only after the
-   batch succeeds. Earlier saves precede the receiver's next reply. A
-   disconnect cannot substitute for an acknowledgment.
+3. While waiting for the other peer's summaries, the sender can replace
+   individual leaf summaries with complete records. It does so only when
+   the encoded record is smaller and fits the speculative budget. This
+   also applies to the initiator's first level. A single branch can mix
+   records and summaries, for example when a long IPv6 endpoint would
+   make one record larger than its summary.
+4. The receiver hashes the inline records and merges them with the ordered
+   summaries to verify each parent. Only records selected by the comparison
+   enter a batch. Matching siblings and stale candidates are discarded.
+   Missing subtrees split into verifiable ranges as needed. A removal wins
+   an equal revision. For conflicting live endpoints at the same revision,
+   peers compare both records to break the tie.
+5. Peers send any remaining records with the header or proofs if the batch
+   fits, or in a separate frame. They alternate when both owe work.
+   The receiver checks record order, counts, hashes and the completion
+   flag before applying changes. It combines verified inline and explicit
+   records in ID order, compares them with the latest membership, atomically
+   saves winning changes, then publishes them and queues them for UDP gossip.
+6. Each reply confirms successful persistence of the changes resolved
+   before that reply. The final proof can carry `finished = true` and
+   acknowledge an inline update in the same frame. If the last sender still
+   needs confirmation for any batch, the receiver returns a separate frame
+   with `finished = true` and no header, branches or changes. A disconnect
+   cannot substitute for an acknowledgment.
 
-Each frame has an **8 KiB speculative budget** for the encoded
-`expansion.speculative` group. The first level, required proofs and records
-count only toward the 64 KiB frame limit. Peers add complete levels in
-breadth-first order until the next level would exceed either limit. The
-receiver checks every supplied branch against its parent, including those
-under matching prefixes. A required group that cannot fit moves to a
-separate frame.
+The **8 KiB speculative budget** is shared per frame. It covers the entire
+encoded `expansion.speculative` group plus the encoded `leaves` fields in
+the first level and required proofs. Inline records inside speculative
+branches count once. The sender adds complete levels in breadth-first
+order while they fit. Required summaries and explicit changes count only
+toward the 64 KiB frame limit.
 
-In the 50,000-member test, changing only `member-09999` takes five frames
-when the responder has the newer version. It can include the record with
-the last proof. When the initiator has the newer version, it needs that
-proof to identify the record and sends it separately, for six frames
-total. Both counts include the persistence acknowledgment.
+In the 50,000-member test, the initiator narrows the difference to
+`member-09990` through `member-09999` and includes those ten records in
+the third frame of the exchange. They occupy 340 bytes in place of 560 bytes
+of leaf summaries. With a newer `member-09999` on the initiator, the
+responder saves just that update and confirms it in frame four. If the
+responder has the newer record, frame four includes it and frame five
+acknowledges persistence.
 
 A disconnect, malformed frame or failed save leaves earlier batches committed.
 The next exchange compares the current roots and skips records that already

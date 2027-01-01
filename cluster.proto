@@ -29,7 +29,10 @@ message SyncHeader {
 }
 
 message Branch {
-  repeated Summary children = 1;
+  // Each child appears in exactly one list. Merge by ID and prefix to
+  // recover the original order, hashing inline records as leaves.
+  repeated Change leaves = 1;
+  repeated Summary children = 2;
 }
 
 message BranchGroup {
@@ -39,9 +42,10 @@ message BranchGroup {
 message SyncBranches {
   // Branches required by the comparison, in traversal order.
   repeated Branch branches = 1;
-  // Exactly once. Complete levels in breadth-first order, up to 8192
-  // encoded bytes inside this group, below the last required comparison
-  // or below first_level in the initiating header.
+  // Exactly once. Complete levels in breadth-first order below the last
+  // required comparison or below first_level in the initiating header.
+  // This group's encoded contents and all leaves fields outside it
+  // share a single 8192-byte budget per frame.
   BranchGroup speculative = 2;
 }
 

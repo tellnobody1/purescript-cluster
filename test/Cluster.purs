@@ -24,6 +24,7 @@ import Effect.Class (liftEffect)
 import Effect.Console (log)
 import Effect.Exception (throw, try)
 import Effect.Ref as Ref
+import Proto.Encode as Encode
 import Proto.Message (Message, encode)
 import Proto.Uint8Array (Uint8Array)
 import Proto.Uint8Array as Bytes
@@ -53,7 +54,7 @@ wire response branches heartbeat rootAck = do
   let a = { id: "a", host: "127.0.0.1", port: 7946, revision: 1.0, removed: false }
       b = { id: "b", host: "", port: 0, revision: 4294967295.0, removed: true }
       digest n = Bytes.fromArray (Array.replicate 32 n)
-      level tree = { children: map Merkle.summary (Merkle.children tree) }
+      level tree = { children: map Merkle.summary (Merkle.children tree), leaves: [] }
       syncHeader tree =
         { clusterId: "test", sender: "a", recipient: "b", root: Merkle.summary tree
         , firstLevel: level tree
@@ -61,15 +62,22 @@ wire response branches heartbeat rootAck = do
       leaf = Merkle.insert a Merkle.empty
       request tree = Wire.emptyFrame { header = notNull (syncHeader tree) }
       reply = (request (Merkle.insert b leaf)) { changes = [ a, b ], finished = true }
-      child = Merkle.insert (a { id = "aa" }) leaf
+      aa = a { id = "aa" }
+      child = Merkle.insert aa leaf
       parent = Merkle.insert b child
-      speculative = [ level child ]
-      comparison = Wire.emptyFrame { expansion = { branches: [ level parent ], speculative } }
+      mixed = { children: [ Merkle.summary child ], leaves: [ b ] }
+      speculative = [ { children: [], leaves: [ a, aa ] } ]
+      comparison = Wire.emptyFrame { expansion = { branches: [ mixed ], speculative } }
   fixture Wire.syncFrameCodec reply response
   fixture Wire.syncFrameCodec comparison branches
-  let preview = (request parent) { expansion = { branches: [], speculative } }
+  let preview = Wire.emptyFrame
+        { header = notNull ((syncHeader parent) { firstLevel = mixed })
+        , expansion = { branches: [], speculative }
+        }
   previewBytes <- encode Wire.syncFrameCodec preview
   check (toMaybe (Wire.syncFrameCodec.decode previewBytes) == Just preview) "Lost the speculative header branches"
+  check (Wire.speculativeSize preview == Wire.speculativeSize comparison)
+    "Inline records in the first level and required branches must cost the same"
 
   -- An ID can end at the root or continue with any of 65 characters.
   let prefix = String.fromCharArray (Array.replicate 95 'p')
@@ -93,6 +101,18 @@ wire response branches heartbeat rootAck = do
        , [ expansion, pending, finished ], [ expansion, Bytes.fromArray [ 32, 2 ] ]
        , [ Bytes.fromArray [ 18, 0 ], finished ], [ Bytes.fromArray [ 18, 4, 18, 0, 18, 0 ], finished ]
        ] malformed
+  -- Two 4 KiB sets of inline records fill the shared budget. Extending
+  -- one field tag with a redundant varint byte must fail on the wire.
+  let leafId c = String.fromCharArray (Array.replicate 51 'p') <> String.singleton c
+      inline = { children: [], leaves: map (\c -> b { id = leafId c, revision = 1.0 }) (Array.take 64 alphabet) }
+      nested tag body = Bytes.concatAll [ Bytes.fromArray [ tag ], Encode.bytes body ]
+      pair left right = nested 18 (Bytes.concatAll [ nested 10 left, nested 10 right, Bytes.fromArray [ 18, 0 ] ])
+      exact = Wire.emptyFrame { expansion = { branches: [ inline, inline ], speculative: [] } }
+  body <- encode Wire.branchCodec inline
+  check (Bytes.length body == 4096 && Wire.speculativeSize exact == Just 8192) "Incorrect inline fixture size"
+  fixture Wire.syncFrameCodec exact (Bytes.concatAll [ pair body body, pending ])
+  let padded = Bytes.concatAll [ Bytes.fromArray [ 138, 0 ], Bytes.slice body 1 (Bytes.length body) ]
+  malformed [ pair padded body, pending ]
   -- These short headers have a single-byte length. Omit their last
   -- field and adjust that length to check first_level presence.
   for_ [ Merkle.empty, leaf ] \tree -> do
@@ -100,7 +120,7 @@ wire response branches heartbeat rootAck = do
     bytes <- encode Wire.syncFrameCodec value
     let firstLevel = Bytes.fromArray [ 42, 0 ]
         base = Bytes.slice bytes 2 (Bytes.length bytes - Bytes.length firstLevel - Bytes.length expansion - Bytes.length pending)
-        header body = Bytes.concatAll [ Bytes.fromArray [ 10, Bytes.length body ], body ]
+        header = nested 10
     check (bytes == Bytes.concatAll [ header (Bytes.concatAll [ base, firstLevel ]), expansion, pending ]
       && toMaybe (Wire.syncFrameCodec.decode bytes) == Just value)
       "Incorrect sync header field presence"

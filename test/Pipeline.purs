@@ -16,14 +16,15 @@ import Data.String.CodeUnits as String
 import Effect.Aff (Aff, Milliseconds(..), attempt, delay, error, throwError)
 import Effect.Aff.AVar as AVar
 import Effect.Class (liftEffect)
-import Effect.Exception (throw)
+import Effect.Exception (message, throw)
 import Effect.Ref as Ref
 import Proto.Message (encode)
 import Proto.Uint8Array (Uint8Array)
 import Proto.Uint8Array as Bytes
 import Test.Cluster.Loopback (check)
 
-data Proof = Header Int Int | Comparison Int Int | Plain
+-- Required branches, speculative branches, and total inline records.
+data Proof = Header Int Int Int | Comparison Int Int Int | Plain
 data Frame = More Proof Int | Final Proof Int
 
 derive instance Eq Proof
@@ -37,60 +38,73 @@ describe bytes = do
   check (Bytes.length bytes <= Sync.maxPayload) "Pipelined frame exceeded 64 KiB"
   case toMaybe (Wire.syncFrameCodec.decode bytes) of
     Nothing -> throwError (error "Unrecognized pipeline frame")
-    Just { header, expansion, changes, finished } -> do
-      group <- encode Wire.branchGroupCodec expansion.speculative
-      check (Bytes.length group <= 8192) "Speculative branches exceeded 8 KiB"
+    Just frame@{ header, expansion, changes, finished } -> do
+      check (maybe false (_ <= 8192) (Wire.speculativeSize frame)) "Speculation exceeded 8 KiB"
       let required = Array.length expansion.branches
           extra = Array.length expansion.speculative
+          inline = foldl (\n b -> n + Array.length b.leaves) 0 (expansion.branches <> expansion.speculative)
           proof = case toMaybe header of
-            Just _ -> Header required extra
+            Just h -> Header required extra (inline + Array.length h.firstLevel.leaves)
             Nothing | required == 0 && extra == 0 -> Plain
-            Nothing -> Comparison required extra
+            Nothing -> Comparison required extra inline
       pure ((if finished then Final else More) proof (Array.length changes))
 
 build :: Array Change -> Merkle.Tree
 build = foldl (flip Merkle.insert) Merkle.empty
 
+type Side = { tree :: Merkle.Tree, expected :: Array Change }
+
 -- Two single-slot channels exercise backpressure and reveal mismatched
--- send/receive decisions. Check persistence at the instant the ack is sent.
-exchange :: Merkle.Tree -> Array Change -> Boolean -> Aff (Array Frame)
-exchange before changes upload = do
+-- send/receive decisions. The final proof itself can acknowledge a save.
+exchangePeers :: Side -> Side -> Boolean -> Aff (Array Frame)
+exchangePeers client server dropAck = do
   requests <- AVar.empty
   responses <- AVar.empty
   frames <- liftEffect (Ref.new [])
-  applied <- liftEffect (Ref.new [])
-  let after = foldl (flip Merkle.insert) before changes
-      recipient = if upload then "b" else "a"
-      expected = map (\row -> { nodeId: recipient, row }) (Array.sortWith _.id changes)
-      peer nodeId remote inbox outbox tree =
-        let send bytes = do
+  let disconnected = "Dropped persistence acknowledgment"
+      peer nodeId remote inbox outbox { tree, expected } = do
+        applied <- liftEffect (Ref.new [])
+        let verifySaves = do
+              saved <- liftEffect (Ref.read applied)
+              check (saved == expected) "Unexpected or uncommitted records in pipelined repair"
+            send bytes = do
               frame <- describe bytes
-              when (frame == ack) do
-                saved <- liftEffect (Ref.read applied)
-                check (nodeId == recipient && saved == expected) "Acknowledged before persistence"
+              case frame of
+                Final _ 0 -> verifySaves
+                _ -> pure unit
               liftEffect (Ref.modify_ (flip Array.snoc frame) frames)
-              AVar.put bytes outbox
+              AVar.put (if dropAck && frame == ack then Nothing else Just bytes) outbox
+            receive = AVar.take inbox >>= maybe (throwError (error disconnected)) pure
             session = { local: { clusterId: "test", nodeId }, current: pure tree }
-            accept rows = Ref.modify_ (_ <> map (\row -> { nodeId, row }) (Array.fromFoldable rows)) applied
-        in Sync.exchange { send, receive: AVar.take inbox, checkEnd: pure unit } session remote accept
+            accept rows = Ref.modify_ (_ <> Array.fromFoldable rows) applied
+        Sync.exchange { send, receive, checkEnd: pure unit } session remote accept
+        verifySaves
       both = parSequence_
-        [ peer "a" (Just "b") responses requests (if upload then after else before)
-        , peer "b" Nothing requests responses (if upload then before else after)
+        [ peer "a" (Just "b") responses requests client
+        , peer "b" Nothing requests responses server
         ]
   result <- parOneOf
     [ attempt both, delay (Milliseconds 5000.0) $> Left (error "Pipelined exchange stalled") ]
-  either throwError pure result
-  actual <- liftEffect (Ref.read applied)
-  check (actual == expected) "Unexpected records or direction in pipelined repair"
+  if dropAck then check (either ((_ == disconnected) <<< message) (const false) result)
+    "Returned without waiting for the earlier batch's persistence acknowledgment"
+  else either throwError pure result
   liftEffect (Ref.read frames)
 
+exchange :: Merkle.Tree -> Array Change -> Boolean -> Aff (Array Frame)
+exchange before changes upload =
+  let sender = { tree: foldl (flip Merkle.insert) before changes, expected: [] }
+      recipient = { tree: before, expected: Array.sortWith _.id changes }
+  in if upload then exchangePeers sender recipient false else exchangePeers recipient sender false
+
 branch :: Merkle.Tree -> Wire.Branch
-branch tree = { children: map Merkle.summary (Merkle.children tree) }
+branch tree = { children: map Merkle.summary (Merkle.children tree), leaves: [] }
 
 replyHeader :: Merkle.Tree -> Wire.SyncFrame
-replyHeader tree = Wire.emptyFrame
-  { header = notNull
-      { clusterId: "test", sender: "b", recipient: "a", root: Merkle.summary tree, firstLevel: branch tree } }
+replyHeader tree = inlineHeader tree (branch tree)
+
+inlineHeader :: Merkle.Tree -> Wire.Branch -> Wire.SyncFrame
+inlineHeader tree firstLevel = Wire.emptyFrame
+  { header = notNull { clusterId: "test", sender: "b", recipient: "a", root: Merkle.summary tree, firstLevel } }
 
 -- Reject invalid headers before replying or applying any record.
 rejectHeader :: Merkle.Tree -> Merkle.Tree -> Maybe String -> Wire.SyncBranches -> Aff Unit
@@ -111,8 +125,8 @@ rejectHeader local remote target expansion = do
 acknowledgments :: Change -> Aff Unit
 acknowledgments change = do
   let one = build [ change ]
-      opening = More (Header 0 0) 0
-      reject local replies expected shouldSave = do
+      opening = More (Header 0 0 0) 0
+      reject target local replies expected shouldSave = do
         sent <- liftEffect (Ref.new [])
         reads <- liftEffect (Ref.new 0)
         attempted <- liftEffect (Ref.new false)
@@ -125,7 +139,7 @@ acknowledgments change = do
               maybe (throwError (error "Disconnected")) (encode Wire.syncFrameCodec)
                 (Array.index replies (index - 1))
             failSave _ = Ref.write true attempted *> throw "Storage unavailable"
-        result <- attempt (Sync.exchange { send, receive, checkEnd: pure unit } session (Just "b") failSave)
+        result <- attempt (Sync.exchange { send, receive, checkEnd: pure unit } session target failSave)
         actual <- liftEffect (Ref.read sent)
         tried <- liftEffect (Ref.read attempted)
         check (isLeft result && actual == expected && tried == shouldSave) "Invalid persistence acknowledgment"
@@ -133,14 +147,24 @@ acknowledgments change = do
   for_ [ [], [ Wire.emptyFrame ], [ finished { changes = [ change ] } ]
        , [ (replyHeader Merkle.empty) { finished = true } ]
        , [ finished { expansion = { branches: [ branch one ], speculative: [] } } ] ] \suffix ->
-    reject one ([ replyHeader Merkle.empty ] <> suffix) [ opening, Final Plain 1 ] false
-  reject Merkle.empty [ (replyHeader one) { changes = [ change ] } ] [ opening ] false
-  reject Merkle.empty [ (replyHeader one) { changes = [ change ], finished = true } ] [ opening ] true
+    reject (Just "b") one ([ replyHeader Merkle.empty ] <> suffix) [ opening, Final Plain 1 ] false
+  reject (Just "b") Merkle.empty [ (replyHeader one) { changes = [ change ] } ] [ opening ] false
+  reject (Just "b") Merkle.empty [ (replyHeader one) { changes = [ change ], finished = true } ] [ opening ] true
+
+  -- An upload resolved by the first level still needs a verified response
+  -- header. A failed inline save must suppress that response entirely.
+  let leaves = [ change, change { id = "b" } ]
+      two = build leaves
+      request = inlineHeader two { children: [], leaves }
+  reject Nothing one [ request ] [] true
+  for_ [ [], [ finished ], [ replyHeader one ] ] \replies ->
+    reject (Just "b") two replies [ More (Header 0 0 2) 0 ] false
 
 verify :: Aff Unit
 verify = do
   let row id = { id, host: "127.0.0.1", port: 7946, revision: 1.0, removed: false }
       newer id = (row id) { revision = 2.0 }
+      long id = (row id) { host = "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff" }
       chain = build (map row [ "a", "aa", "aaa", "aaaa", "aaaaa", "aaaaaa" ])
       subtree = Merkle.insert (row "aa") (Merkle.insert (row "aaa") Merkle.empty)
       tree = Merkle.insert (row "a") subtree
@@ -153,47 +177,74 @@ verify = do
   acknowledgments (row "a")
 
   equal <- exchange chain [] false
-  check (equal == [ More (Header 0 4) 0, Final (Header 0 0) 0 ])
+  check (equal == [ More (Header 0 4 6) 0, Final (Header 0 0 0) 0 ])
     "Identical membership should finish with the response header"
 
   -- Five branch levels, with only the deepest leaf changed.
   for_ [ true, false ] \upload -> do
     frames <- exchange chain [ newer "aaaaaa" ] upload
-    let expected = if upload then [ More (Header 4 0) 0, Final Plain 1 ] else [ Final (Header 4 0) 1 ]
-    check (frames == [ More (Header 0 4) 0 ] <> expected <> [ ack ])
-      "Expected all four levels in the headers and a single persistence acknowledgment"
+    let expected = if upload then [ Final (Header 4 0 0) 0 ] else [ Final (Header 4 0 0) 1, ack ]
+    check (frames == [ More (Header 0 4 6) 0 ] <> expected)
+      "Expected inline leaves across all levels and acknowledgment after persistence"
+
+  -- A long IPv6 address costs more than its leaf summary. Only the
+  -- smaller IPv4 sibling should be inline, leaving one explicit update.
+  mixed <- exchange (build [ row "a", row "b" ]) [ (long "b") { revision = 2.0 } ] true
+  check (mixed == [ More (Header 0 0 1) 0, More (Header 0 0 0) 0, Final Plain 1, ack ])
+    "Expected the larger IPv6 record to follow its summary"
+
+  -- A tombstone wins a revision tie. A winning explicit change with an
+  -- earlier ID must stay ahead of the inline winner in persistence order.
+  let removed = (row "b") { host = "", port = 0, removed = true }
+  both <- exchange (build [ row "a", row "b" ]) [ (long "a") { revision = 2.0 }, removed ] true
+  check (both == mixed) "An inline tombstone was retransmitted with the explicit change"
+
+  -- A complete window of 409 records leaves the B comparison for a
+  -- second response. That proof acknowledges the inline B2, but the
+  -- responder still needs confirmation for its earlier 409 records.
+  let batch = map (row <<< append "a" <<< show) (Array.range 100 508)
+      client = { tree: build [ row "b1", newer "b2" ], expected: batch }
+      server = { tree: build (batch <> [ row "b1", row "b2" ]), expected: [ newer "b2" ] }
+  for_ [ false, true ] \dropAck -> do
+    consecutive <- exchangePeers client server dropAck
+    check (consecutive ==
+      [ More (Header 0 0 2) 0, More (Header 0 0 0) 409, Final (Comparison 1 0 0) 0, ack ])
+      "Expected the final proof and an acknowledgment for the preceding batch"
 
   -- One changed leaf among 50,000 five-digit IDs. Both headers can
   -- speculate one full level. Only the differing path needs replies.
   let member i = row ("member-" <> String.takeRight 5 ("0000" <> show i))
       members = build (map member (Array.range 0 49999))
-      start = [ More (Header 0 5) 0, More (Header 2 10) 0, More (Comparison 3 0) 0 ]
+      start = [ More (Header 0 5 0) 0, More (Header 2 10 0) 0, More (Comparison 3 0 10) 0 ]
   for_ [ true, false ] \upload -> do
     repair <- exchange members [ newer "member-09999" ] upload
-    let expected = if upload then [ More (Comparison 1 0) 0, Final Plain 1 ] else [ Final (Comparison 1 0) 1 ]
-    check (repair == start <> expected <> [ ack ])
-      "Expected one acknowledged record, piggybacked when the responder has the newer version"
+    let expected = if upload then [ Final (Comparison 1 0 0) 0 ] else [ Final (Comparison 1 0 0) 1, ack ]
+    check (repair == start <> expected)
+      "Expected ten candidates and a single winning record in four or five frames"
 
-  -- A single complete level fits exactly. Extending one leaf by one
-  -- byte forces the comparison out of the initiator's header.
+  -- The 23-byte inline Z and 8,169-byte speculative group fit together.
+  -- Extending one summary by one byte must displace the complete group.
   for_ [ true, false ] \fits -> do
     let stem = String.fromCharArray (Array.replicate 80 'p')
-        leaf edge = row (stem <> String.singleton edge <> (if fits && edge == 'a' then "" else "x"))
-        leaves = map leaf alphabet
-        group = [ branch (foldl (flip Merkle.insert) Merkle.empty leaves) ]
-        old = Array.cons (row "z") leaves
-    encoded <- encode Wire.branchGroupCodec group
-    check (Bytes.length encoded == (if fits then 8192 else 8193)) "Incorrect boundary fixture size"
-    frames <- exchange (build old) [ newer (stem <> "bx") ] true
-    check (Array.head frames == Just (More (Header 0 (if fits then 1 else 0)) 0))
-      "Speculative depth did not respect the exact encoded budget"
-    if fits then do
+        short = if fits then 24 else 23
+        leaf i edge = long (stem <> String.singleton edge <> (if i < short then "" else "x"))
+        leaves = Array.mapWithIndex leaf alphabet
+        sub = build leaves
+        old = Merkle.insert (row "z") sub
+        initial = inlineHeader old { children: [ Merkle.summary sub ], leaves: [ row "z" ] }
+        candidate = initial { expansion = { branches: [], speculative: [ branch sub ] } }
+        update = (long (stem <> "b")) { revision = 2.0 }
+    check (Wire.speculativeSize candidate == Just (if fits then 8192 else 8193)) "Incorrect boundary fixture size"
+    encoded <- encode Wire.syncFrameCodec candidate
+    check (toMaybe (Wire.syncFrameCodec.decode encoded) == (if fits then Just candidate else Nothing))
+      "Incorrect combined receive budget for inline and speculative branches"
+    frames <- exchange old [ update ] true
+    check (Array.head frames == Just (More (Header 0 (if fits then 1 else 0) 1) 0))
+      "Speculative depth did not respect the combined encoded budget"
+    when fits do
       -- Both levels fit individually. Their combined size exceeds 8 KiB.
-      nested <- exchange (build (Array.cons (row "p") old)) [ newer (stem <> "bx") ] false
-      check (Array.head nested == Just (More (Header 0 1) 0)) "Expected expansion to stop after one level"
-    else do
-      let wide = foldl (flip Merkle.insert) Merkle.empty old
-      rejectHeader wide wide Nothing { branches: [], speculative: group }
+      nested <- exchange (Merkle.insert (row "p") old) [ update ] false
+      check (Array.head nested == Just (More (Header 0 1 2) 0)) "Expected expansion to stop after one level"
 
   -- Six branches of 65 long prefixes, each with two leaves. The current
   -- and following groups fit separately but cannot share a 64 KiB frame.
@@ -205,8 +256,8 @@ verify = do
       old = Array.concatMap (\key -> [ row (key <> "0"), row (key <> "1") ]) keys
   for_ [ true, false ] \upload -> do
     frames <- exchange (build old) (map (\key -> newer (key <> "1")) keys) upload
-    check (Array.head frames == Just (More (Header 0 0) 0)) "Expected no partial wide level"
-    check (Array.elem (More (Comparison 6 0) 0) frames) "Expected a standalone comparison at the frame limit"
+    check (Array.head frames == Just (More (Header 0 0 0) 0)) "Expected no partial wide level"
+    check (Array.elem (More (Comparison 6 0 0) 0) frames) "Expected a standalone comparison at the frame limit"
 
   -- The required group fits by itself but would overflow the response
   -- header when combined with the first level of 65 long prefixes.
@@ -214,9 +265,9 @@ verify = do
         edge <- alphabet
         digit <- String.toCharArray "012345"
         let id = prefix <> "p" <> String.singleton edge <> String.singleton digit
-        pure ((row id) { revision = 4294967294.0 })
+        pure ((long id) { revision = 4294967294.0 })
   split <- exchange (build large) (map (\r -> r { revision = 4294967295.0 }) large) false
   check (split ==
-    [ More (Header 0 0) 0, More (Header 0 0) 0, More (Comparison 65 0) 0
-    , More (Comparison 65 0) 0, Final Plain 390, ack ])
+    [ More (Header 0 0 0) 0, More (Header 0 0 0) 0, More (Comparison 65 0 0) 0
+    , More (Comparison 65 0 0) 0, Final Plain 390, ack ])
     "Expected the wide proof and record batch to use separate frames"

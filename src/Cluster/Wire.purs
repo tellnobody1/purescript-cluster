@@ -1,20 +1,23 @@
 module Cluster.Wire
   ( SyncFrame, SyncHeader, Branch, SyncBranches, Heartbeat, Kind(..)
-  , emptyFrame, syncFrameCodec, branchGroupCodec, speculativeBudget, heartbeatCodec
+  , emptyFrame, syncFrameCodec, branchCodec, branchGroupCodec, speculativeBudget, speculativeSize, heartbeatCodec
   ) where
 
 import Prelude
 
 import Cluster.Membership (Change)
 import Cluster.Merkle (Summary)
+import Data.Array as Array
 import Data.Either (Either(..), note)
-import Data.Nullable (Nullable, notNull, null, toMaybe)
+import Data.Foldable (all)
+import Data.Maybe (Maybe(..), isNothing, maybe)
+import Data.Nullable (Nullable, notNull, null, toMaybe, toNullable)
 import Proto.Message (Encoder, Field, Message, alternative, boolean, byteString, choice, field, int32, message, optional, repeated, required, string, uint32)
 import Proto.Uint8Array (Uint8Array)
 import Proto.Uint8Array as Bytes
 
 -- Spago consumers need no codegen step. Tests check the codecs against protoc.
-type Branch = { children :: Array Summary }
+type Branch = { children :: Array Summary, leaves :: Array Change }
 type SyncBranches = { branches :: Array Branch, speculative :: Array Branch }
 type SyncHeader =
   { clusterId :: String, sender :: String, recipient :: String
@@ -74,13 +77,25 @@ syncHeaderCodec = message $
 
 branchCodec :: Message Branch
 branchCodec = message $
-  (\children -> { children }) <$> field "children" _.children (repeated 1 summaryCodec)
+  (\leaves children -> { children, leaves })
+    <$> field "leaves" _.leaves (repeated 1 changeCodec)
+    <*> field "children" _.children (repeated 2 summaryCodec)
 
 branchGroupCodec :: Message (Array Branch)
 branchGroupCodec = message $ field "branches" identity (repeated 1 branchCodec)
 
 speculativeBudget :: Int
 speculativeBudget = 8 * 1024
+
+-- A repeated field has the same size when collected into one branch.
+-- The speculative group already includes its own leaves and wrappers.
+speculativeSize :: SyncFrame -> Maybe Int
+speculativeSize frame = do
+  let first = maybe [] (_.firstLevel >>> _.leaves) (toMaybe frame.header)
+      leaves = first <> Array.concatMap _.leaves frame.expansion.branches
+  inline <- toMaybe (branchCodec.encode { children: [], leaves })
+  extra <- toMaybe (branchGroupCodec.encode frame.expansion.speculative)
+  pure (Bytes.length inline + Bytes.length extra)
 
 -- Check the original length-delimited payload before decoding any of its
 -- branches. Re-encoding would lose padding from noncanonical varints.
@@ -100,13 +115,32 @@ syncBranchesCodec = message $
     <$> field "branches" _.branches (repeated 1 branchCodec)
     <*> field "speculative" _.speculative (exactlyOnce 2 speculativeCodec)
 
-syncFrameCodec :: Message SyncFrame
-syncFrameCodec = message $
+frameCodec :: Message SyncFrame
+frameCodec = message $
   (\header expansion changes finished -> { header, expansion, changes, finished })
     <$> field "header" _.header (optional 1 syncHeaderCodec)
     <*> field "expansion" _.expansion (exactlyOnce 2 syncBranchesCodec)
     <*> field "changes" _.changes (repeated 3 changeCodec)
     <*> field "finished" _.finished (exactlyOnce 4 boolean)
+
+-- Small frames fit by construction. For larger ones the raw group check
+-- suffices unless mandatory branches can also contain inline records.
+-- In that case require canonical bytes so padding or shadowed fields
+-- cannot hide usage from the combined size check.
+syncFrameCodec :: Message SyncFrame
+syncFrameCodec = frameCodec { decode = checked }
+  where
+  checked bytes = toNullable do
+    frame <- toMaybe (frameCodec.decode bytes)
+    if Bytes.length bytes <= speculativeBudget ||
+        (isNothing (toMaybe frame.header) && all (Array.null <<< _.leaves) frame.expansion.branches)
+      then Just frame
+    else do
+      spent <- speculativeSize frame
+      if spent > speculativeBudget then Nothing
+      else do
+        canonical <- toMaybe (frameCodec.encode frame)
+        if canonical == bytes then Just frame else Nothing
 
 heartbeatCodec :: Message Heartbeat
 heartbeatCodec = message $
