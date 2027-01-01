@@ -1,0 +1,11 @@
+{
+  "name": "purescript-cluster",
+  "private": true,
+  "type": "module",
+  "packageManager": "bun@1.5.0",
+  "devDependencies": {
+    "purescript": "0.15.17",
+    "purs-backend-es": "1.4.3",
+    "spago": "1.0.6"
+  }
+}

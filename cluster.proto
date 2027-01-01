@@ -1,0 +1,25 @@
+edition = "2026";
+package cluster.v1;
+
+message Change {
+  string id = 1;
+  string url = 2;
+  uint32 revision = 3;
+  bool removed = 4;
+}
+
+// Membership is replicated. Reachability stays local to each node.
+message State {
+  string cluster_id = 1;
+  string node_id = 2;
+  repeated Change changes = 3;
+}
+
+message Exchange {
+  string recipient = 1;
+  State state = 2;
+}
+
+service Membership {
+  rpc Gossip(Exchange) returns (State);
+}

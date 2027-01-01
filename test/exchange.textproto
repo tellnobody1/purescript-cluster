@@ -1,0 +1,7 @@
+recipient: "b"
+state {
+  cluster_id: "test"
+  node_id: "a"
+  changes { id: "a" url: "https://a.example/rpc" revision: 1 removed: false }
+  changes { id: "b" url: "" revision: 4294967295 removed: true }
+}

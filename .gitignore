@@ -1,0 +1,6 @@
+.build/
+.spago/
+node_modules/
+output/
+output-es/
+.DS_Store
