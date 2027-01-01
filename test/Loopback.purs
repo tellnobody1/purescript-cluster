@@ -55,6 +55,11 @@ tombstones lo hi =
 withRestored :: Cluster.Config -> Array Cluster.Change -> (Peer -> Aff Unit) -> Aff Unit
 withRestored opts changes = withPeer (opts { storage = opts.storage { load = foreachE changes } })
 
+staticSession :: String -> Map.Map String Cluster.Change -> Effect Sync.Session
+staticSession nodeId table =
+  let generation = "00000000-0000-4000-8000-00000000000" <> nodeId
+  in Sync.session { clusterId: "test", nodeId } (pure (Sync.initial generation table))
+
 check :: Boolean -> String -> Aff Unit
 check ok reason = unless ok (throwError (error reason))
 
@@ -69,6 +74,16 @@ expectHealth from id expected = do
   check (any (\m -> m.id == id && m.reachability == expected) members)
     ("Unexpected reachability from " <> from.node.id <> " to " <> id)
 
+-- Count records on the wire. Checking saves alone would also pass if
+-- every exchange transferred the entire table.
+expectBatches :: Peer -> Sync.Session -> Array (Array Cluster.Change) -> Aff Unit
+expectBatches server reader expected = do
+  batches <- liftEffect (Ref.new [])
+  Tcp.request server.node reader \_ incoming ->
+    Ref.modify_ (flip Array.snoc (Array.fromFoldable incoming)) batches
+  actual <- liftEffect (Ref.read batches)
+  check (actual == expected) ("Unexpected sync batches " <> show actual)
+
 discovery :: Aff Unit
 discovery = withPeer (config "a" []) \a -> withPeer (config "b" [ a.node ]) \b ->
   withPeer (config "c" [ b.node ]) \c -> do
@@ -81,8 +96,11 @@ discovery = withPeer (config "a" []) \a -> withPeer (config "b" [ a.node ]) \b -
     Cluster.gossip a.cluster
     Cluster.gossip c.cluster
     expectIds a [ "a", "b" ]
-    -- Between full syncs, A learns about C from B's UDP reply.
+    reader <- liftEffect $ staticSession "e" Map.empty
+    expectBatches a reader [ [ active a.node, active b.node ] ]
+    -- A learns about C via UDP and can immediately forward that change over TCP.
     Cluster.gossip a.cluster
+    expectBatches a reader [ [ active c.node ] ]
     for_ [ a, b, c ] \peer -> expectIds peer [ "a", "b", "c" ]
     expectHealth a "b" Reachable
     expectHealth c "b" Reachable
@@ -174,6 +192,39 @@ concurrentRejoin = do
       check (writes == [ [ (active b.node) { revision = 3.0 } ], [ removed "c" ] ])
         "Expected each winning record in its own TCP batch"
 
+incremental :: Aff Unit
+incremental = do
+  let w = active { id: "w", host, port: 7945 }
+      x = { id: "x", host, port: 7946 }
+      y = { id: "y", host, port: 7947 }
+      z = { id: "z", host, port: 7948 }
+      moved = (active z) { port = 7949, revision = 2.0 }
+  saved <- liftEffect $ store [ active x, active y ]
+  reader <- liftEffect $ staticSession "b" Map.empty
+  other <- liftEffect $ staticSession "c" (Map.singleton w.id w)
+  let opts = (config "a" []) { storage = saved.storage }
+  withPeer opts \a -> do
+    expectBatches a reader [ [ active x, active y ] ]
+    expectBatches a reader []
+    liftEffect do
+      Cluster.remove a.cluster x.id
+      Cluster.join a.cluster z
+      Cluster.join a.cluster (z { port = moved.port })
+    failed <- attempt (Tcp.request a.node reader \_ _ -> throw "Rejected delta")
+    check (isLeft failed) "Failed response callback acknowledged a delta"
+    expectBatches a reader [ [ removed x.id, moved ] ]
+    expectBatches a reader []
+    expectBatches a other [ [ removed x.id, active y, moved ] ]
+    expectBatches a other []
+    -- Forward C's upload to B. Removing Y during B's callback puts the
+    -- removal beyond the watermark already advertised to B.
+    Tcp.request a.node reader \_ incoming -> do
+      unless (incoming == Map.singleton w.id w) (throw "Unexpected forwarded delta")
+      Cluster.remove a.cluster y.id
+    expectBatches a reader [ [ removed y.id ] ]
+  withPeer opts \restarted ->
+    expectBatches restarted reader [ [ w, removed x.id, removed y.id, moved ] ]
+
 -- A failed final batch leaves earlier batches visible and durable. A replay
 -- writes only what was missing, without publishing the failed removal early.
 failedSave :: Aff Unit
@@ -188,7 +239,8 @@ failedSave = do
           then Ref.write rows failed *> throw "disk full"
           else saved.storage.save rows
   withPeer ((config "a" []) { storage = saved.storage { save = save } }) \a -> do
-    let request = Tcp.request a.node { clusterId: "test", nodeId: "b" } table (const (pure unit))
+    session <- liftEffect $ staticSession "b" table
+    let request = Tcp.request a.node session (\_ _ -> pure unit)
     result <- attempt request
     check (isLeft result) "Acknowledged a failed membership write"
     expectIds a [ "a", "c" ]
@@ -284,9 +336,8 @@ udpOnly = withPeer (config "a" []) \a -> do
 -- but a successful stream cannot stand in for the missing ACK.
 tcpOnly :: Aff Unit
 tcpOnly = withPeer (config "a" []) \a -> do
-  let identityB = { clusterId: "test", nodeId: "b" }
-      table = Map.singleton "c" (active { id: "c", host, port: 7946 })
-      start = Tcp.listen host 0 identityB (pure table) (const (pure unit))
+  session <- liftEffect $ staticSession "b" (Map.singleton "c" (active { id: "c", host, port: 7946 }))
+  let start = Tcp.listen host 0 session (\_ _ -> pure unit)
   bracket start (liftEffect <<< Tcp.close) \server -> do
     port <- liftEffect $ Tcp.port server
     liftEffect $ Cluster.join a.cluster { id: "b", host, port }
@@ -298,12 +349,11 @@ tcpOnly = withPeer (config "a" []) \a -> do
 -- connection can still reply, but its new record must never reach storage.
 staleResponse :: Aff Unit
 staleResponse = withPeer (config "a" []) \a -> do
-  let identityB = { clusterId: "test", nodeId: "b" }
-      table = Map.singleton "c" (active { id: "c", host, port: 7946 })
-      replace incoming = for_ (Map.lookup "b" incoming) \b -> do
+  session <- liftEffect $ staticSession "b" (Map.singleton "c" (active { id: "c", host, port: 7946 }))
+  let replace _ incoming = for_ (Map.lookup "b" incoming) \b -> do
         Cluster.remove a.cluster b.id
         Cluster.join a.cluster { id: b.id, host: b.host, port: b.port }
-  bracket (Tcp.listen host 0 identityB (pure table) replace) (liftEffect <<< Tcp.close) \server -> do
+  bracket (Tcp.listen host 0 session replace) (liftEffect <<< Tcp.close) \server -> do
     port <- liftEffect (Tcp.port server)
     liftEffect $ Cluster.join a.cluster { id: "b", host, port }
     Cluster.gossip a.cluster
@@ -327,7 +377,7 @@ largeSync = do
     withPeer (optsA b.node) \a -> do
       Cluster.gossip a.cluster
       expectIds a [ "z" ]
-    -- A fresh connection forces another full exchange with identical records.
+    -- A fresh generation forces another full exchange with identical records.
     withPeer (optsA b.node) \restarted -> do
       expectIds restarted [ "z" ]
       Cluster.gossip restarted.cluster
@@ -363,6 +413,7 @@ verify = do
   movedSeeds
   restoredContacts
   concurrentRejoin
+  incremental
   failedSave
   failedResponse
   bootstrap

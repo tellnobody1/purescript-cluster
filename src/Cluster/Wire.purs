@@ -1,15 +1,20 @@
 module Cluster.Wire
-  ( SyncHeader, SyncBatch, Heartbeat
+  ( SyncCursor, SyncHeader, SyncBatch, Heartbeat
   , syncHeaderCodec, syncBatchCodec, heartbeatCodec
   ) where
 
 import Prelude
 
 import Cluster.Membership (Change)
-import Proto.Message (Message, boolean, field, int32, message, repeated, required, string, uint32)
+import Data.Nullable (Nullable)
+import Proto.Message (Message, boolean, field, int32, int64, message, optional, repeated, required, string, uint32)
 
 -- Spago consumers need no codegen step. Tests check the codecs against protoc.
-type SyncHeader = { clusterId :: String, sender :: String, recipient :: String }
+type SyncCursor = { generation :: String, sequence :: Number }
+type SyncHeader =
+  { clusterId :: String, sender :: String, recipient :: String
+  , watermark :: SyncCursor, received :: Nullable SyncCursor
+  }
 type SyncBatch = { changes :: Array Change }
 
 type Heartbeat =
@@ -26,12 +31,20 @@ changeCodec = message $
     <*> field "revision" _.revision (required 4 uint32)
     <*> field "removed" _.removed (required 5 boolean)
 
+syncCursorCodec :: Message SyncCursor
+syncCursorCodec = message $
+  (\generation sequence -> { generation, sequence })
+    <$> field "generation" _.generation (required 1 string)
+    <*> field "sequence" _.sequence (required 2 int64)
+
 syncHeaderCodec :: Message SyncHeader
 syncHeaderCodec = message $
-  (\clusterId sender recipient -> { clusterId, sender, recipient })
+  (\clusterId sender recipient watermark received -> { clusterId, sender, recipient, watermark, received })
     <$> field "cluster_id" _.clusterId (required 1 string)
     <*> field "sender" _.sender (required 2 string)
     <*> field "recipient" _.recipient (required 3 string)
+    <*> field "watermark" _.watermark (required 4 syncCursorCodec)
+    <*> field "received" _.received (optional 5 syncCursorCodec)
 
 syncBatchCodec :: Message SyncBatch
 syncBatchCodec = message $

@@ -11,6 +11,7 @@ import Cluster.Membership as Membership
 import Cluster.Sync as Sync
 import Cluster.Tcp as Tcp
 import Cluster.Udp as Udp
+import Cluster.Wire as Wire
 import Control.Parallel (parOneOf)
 import Data.Array as Array
 import Data.Either (either, isRight)
@@ -58,7 +59,7 @@ type Config =
   }
 
 type View =
-  { table :: Membership
+  { snapshot :: Sync.Snapshot
   , contacts :: Map String Node
   , health :: Map String Reachability
   }
@@ -67,6 +68,7 @@ type Core =
   { config :: Config
   , seeds :: Map String Node
   , view :: Ref View
+  , session :: Sync.Session
   , queue :: Ref Gossip.Queue
   , closed :: AVar Unit
   }
@@ -82,9 +84,6 @@ newtype Cluster = Cluster
   , idle :: AVar Unit
   }
 
-identityOf :: Config -> Sync.Identity
-identityOf { clusterId, nodeId } = { clusterId, nodeId }
-
 loadView :: Config -> Map String Node -> Effect View
 loadView config seeds = do
   pending <- Ref.new { table: Map.empty, contacts: Map.delete config.nodeId seeds }
@@ -95,7 +94,8 @@ loadView config seeds = do
     let contacts = Membership.updateContact config.nodeId seeds view.contacts entry
     Ref.write { table, contacts } pending
   { table, contacts } <- Ref.read pending
-  pure { table, contacts, health: Map.empty }
+  generation <- Membership.uuid
+  pure { snapshot: Sync.initial generation table, contacts, health: Map.empty }
 
 -- Opening a node never enrolls it. Bind TCP first so port zero can select
 -- the same ephemeral port for both sockets. Clean up on partial startup.
@@ -117,17 +117,18 @@ open config = generalBracket start
       unless (all validSeed config.seeds && Map.size seeds == Array.length config.seeds) $
         throw "Invalid or duplicate cluster seed"
       view <- loadView config seeds >>= Ref.new
+      session <- Sync.session { clusterId: config.clusterId, nodeId: config.nodeId }
+        (_.snapshot <$> Ref.read view)
       queue <- Ref.new Gossip.empty
       closed <- Signal.empty
-      pure { config, seeds, view, queue, closed }
+      pure { config, seeds, view, session, queue, closed }
     rotation <- liftEffect $ Ref.new
       { probe: config.nodeId, sync: config.nodeId, untilSync: 0, bootstrap: true }
     idle <- AVar.new unit
-    let current = _.table <$> Ref.read core.view
-    tcp <- Tcp.listen config.host config.port (identityOf config) current (merge core)
+    tcp <- Tcp.listen config.host config.port core.session (merge core <<< Just)
     catchError (do
       number <- liftEffect $ Tcp.port tcp
-      udp <- Udp.listen config.host number config.clusterId config.nodeId core.queue (merge core)
+      udp <- Udp.listen config.host number config.clusterId config.nodeId core.queue (merge core Nothing)
       pure (Cluster { core, tcp, udp, port: number, rotation, idle }))
       \err -> liftEffect (Tcp.close tcp) *> throwError err
 
@@ -145,25 +146,26 @@ ensureOpen core = do
   when (isJust closed) (throw "Cluster is closed")
 
 -- Only a successful batch may affect membership, contacts or gossip.
-commit :: Core -> View -> Membership.Update -> Effect Unit
-commit core old { table, changes } = unless (Array.null changes) do
+commit :: Core -> Maybe Wire.SyncHeader -> View -> Membership.Update -> Effect Unit
+commit core source old update@{ changes } = unless (Array.null changes) do
+  snapshot <- Sync.record source old.snapshot update
   core.config.storage.save changes
   let contacts = foldl (Membership.updateContact core.config.nodeId core.seeds) old.contacts changes
       health = foldl (\acc entry -> Map.delete entry.id acc) old.health changes
   Ref.modify_ (Gossip.enqueue changes) core.queue
-  Ref.write { table, contacts, health } core.view
+  Ref.write { snapshot, contacts, health } core.view
 
-merge :: Core -> Membership -> Effect Unit
-merge core incoming = unless (Map.isEmpty incoming) do
+merge :: Core -> Maybe Wire.SyncHeader -> Membership -> Effect Unit
+merge core source incoming = unless (Map.isEmpty incoming) do
   ensureOpen core
   view <- Ref.read core.view
-  commit core view (Membership.merge view.table incoming)
+  commit core source view (Membership.merge view.snapshot.table incoming)
 
 change :: Cluster -> String -> Maybe Membership.Endpoint -> Effect Unit
 change (Cluster c) id endpoint = do
   ensureOpen c.core
   view <- Ref.read c.core.view
-  either throw (commit c.core view) (Membership.change id endpoint view.table)
+  either throw (commit c.core Nothing view) (Membership.change id endpoint view.snapshot.table)
 
 join :: Cluster -> Node -> Effect Unit
 join cluster node = change cluster node.id (Just { host: node.host, port: node.port })
@@ -180,7 +182,7 @@ members (Cluster c) = do
       member entry
         | entry.removed = Nothing
         | otherwise = Just { id: entry.id, host: entry.host, port: entry.port, reachability: status entry.id }
-  pure (Array.mapMaybe member (Array.fromFoldable view.table))
+  pure (Array.mapMaybe member (Array.fromFoldable view.snapshot.table))
 
 -- Track the two peer records for this round. A TCP batch may itself
 -- announce a rejoin. A replacement from outside the round invalidates
@@ -201,23 +203,23 @@ sync core probe target = do
   -- storage errors to the caller of gossip.
   failure <- liftEffect (Ref.new Nothing)
   let failed err = Ref.write (Just err) failure *> throwException err
-      applyBatch incoming = do
+      applyBatch source incoming = do
         ensureOpen core
         view <- Ref.read core.view
-        valid <- unchanged view.table target
+        valid <- unchanged view.snapshot.table target
         unless valid (throw "Cluster sync peer replaced")
-        keepProbe <- unchanged view.table probe
-        let update = Membership.merge view.table incoming
+        keepProbe <- unchanged view.snapshot.table probe
+        let update = Membership.merge view.snapshot.table incoming
             follow peer = Ref.write (Map.lookup peer.node.id update.table) peer.expected
-        catchException failed (commit core view update)
+        catchException failed (commit core (Just source) view update)
         follow target
         when keepProbe (follow probe)
       exchange node = do
         view <- liftEffect (Ref.read core.view)
-        valid <- liftEffect (unchanged view.table target)
+        valid <- liftEffect (unchanged view.snapshot.table target)
         if not valid then pure false
         else do
-          result <- attempt (Tcp.request node (identityOf core.config) view.table applyBatch)
+          result <- attempt (Tcp.request node core.session applyBatch)
           liftEffect (Ref.read failure) >>= traverse_ throwError
           pure (isRight result)
   complete <- exchange target.node
@@ -228,7 +230,7 @@ sync core probe target = do
 recordHealth :: Core -> Node -> Reachability -> Effect Unit
 recordHealth core peer outcome = Ref.modify_ update core.view
   where
-  update view = case Map.lookup peer.id view.table of
+  update view = case Map.lookup peer.id view.snapshot.table of
     Just entry | entry.host == peer.host && entry.port == peer.port ->
       view { health = Map.insert peer.id outcome view.health }
     _ -> view
@@ -250,18 +252,18 @@ roundTrip (Cluster c) = do
   let next cursor = Membership.nextPeer cursor before.contacts
   for_ (next rotation.probe) \peer -> do
     let target = if rotation.untilSync == 0 then next rotation.sync else Nothing
-    probed <- liftEffect (track before.table peer)
-    remote <- liftEffect (traverse (track before.table) target)
-    let full = maybe (pure false) (sync c.core probed) remote
+    probed <- liftEffect (track before.snapshot.table peer)
+    remote <- liftEffect (traverse (track before.snapshot.table) target)
+    let exchange = maybe (pure false) (sync c.core probed) remote
     Tuple probe complete <- sequential $
-      Tuple <$> parallel (Udp.probe c.udp peer) <*> parallel full
+      Tuple <$> parallel (Udp.probe c.udp peer) <*> parallel exchange
     liftEffect do
       ensureOpen c.core
       current <- Ref.read c.core.view
-      validProbe <- unchanged current.table probed
-      validSync <- maybe (pure false) (unchanged current.table) remote
+      validProbe <- unchanged current.snapshot.table probed
+      validSync <- maybe (pure false) (unchanged current.snapshot.table) remote
       when (validProbe && probe.sent) do
-        for_ probe.reply (merge c.core)
+        for_ probe.reply (merge c.core Nothing)
         recordHealth c.core peer (if isJust probe.reply then Reachable else Unreachable)
       advance rotation peer target (complete && validSync) >>= flip Ref.write c.rotation
 

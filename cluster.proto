@@ -9,11 +9,21 @@ message Change {
   bool removed = 5;
 }
 
-// Each direction of a TCP exchange begins with its own header.
+// Sequences are local to a single generation of the sending node.
+message SyncCursor {
+  string generation = 1;
+  int64 sequence = 2;
+}
+
+// Both peers exchange headers before either sends membership batches.
 message SyncHeader {
   string cluster_id = 1;
   string sender = 2;
   string recipient = 3;
+  // Upper bound for the sender's outgoing stream.
+  SyncCursor watermark = 4;
+  // Last completed stream from the recipient. Omit to request all records.
+  SyncCursor received = 5;
 }
 
 // Nonempty batches in strictly increasing ID order across the stream.

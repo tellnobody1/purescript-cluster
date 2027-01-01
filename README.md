@@ -100,7 +100,7 @@ run config = bracket (Cluster.open config) (liftEffect <<< Cluster.close) \clust
 ## What happens on a tick
 
 Both transports start with the next ID after the local node and wrap around
-in sorted order. They advance independently so every peer gets a full sync
+in sorted order. They advance independently so every peer gets a TCP sync
 even when the number of peers divides the sync interval.
 
 - **UDP** probes one peer in ID order. A probe and its acknowledgment carry up to
@@ -111,8 +111,8 @@ even when the number of peers divides the sync interval.
   If neither send was queued locally, the previous health hint is preserved.
 - **TCP** starts on the first tick with a peer. Until the first successful
   exchange, each failure schedules another attempt in one to four active ticks,
-  chosen at random. After that, full synchronization runs every 30 active ticks
-  to repair lost, displaced or expired deltas.
+  chosen at random. After that, incremental synchronization runs every
+  30 active ticks to repair lost, displaced or expired deltas.
 
 When both are due, they run concurrently. The node commits each TCP batch
 as it arrives, then merges the UDP reply separately when both finish. If
@@ -132,14 +132,31 @@ restart and never changes ownership.
 
 ## TCP synchronization
 
-The initiator streams its membership first. Once the receiver gets the end
-marker, it sends its current membership back over the same connection. Each
-direction uses the same sequence.
+Each node creates a random generation ID on startup. Restored records start at
+sequence zero. Each winning change from an administrator, UDP or TCP advances
+the local sequence. Only the latest change per ID since startup is indexed.
+Per-member revisions still resolve conflicts independently of this sequence.
 
-1. A `SyncHeader` identifies the cluster, sender and recipient.
-2. Zero or more nonempty `SyncBatch` messages carry records in strictly
-   increasing node ID order, including removals.
-3. A zero-length frame completes the stream, including an empty membership.
+1. The initiator sends a `SyncHeader` and the other node replies with its
+   own header. Each identifies the cluster, sender and recipient and advertises
+   two cursors. The `watermark` gives the generation and sequence of the
+   sender's immutable view at handshake time. The optional `received` cursor
+   identifies the last completed stream from that peer.
+2. The initiator sends zero or more nonempty `SyncBatch` messages in increasing
+   member ID order, including removals. A zero-length frame ends the upload.
+3. The other node then sends its batches and end marker over the same connection.
+   Both sides use the views captured with their headers. Concurrent changes
+   after those watermarks remain eligible for the next exchange.
+
+With a matching generation, each sender selects only records newer than the
+peer's cursor. It skips changes supplied by that same peer generation over TCP.
+If both nodes learned the same change through UDP or another peer, both can
+send it once. The merge skips redundant writes.
+
+Equal cursors need no scan or record batches. Selecting a delta scans the
+IDs modified since startup. A missing cursor or generation mismatch triggers
+a full transfer in that direction. Cursors live in memory, so the first
+exchange after a restart transfers both tables.
 
 Every frame starts with a four-byte big-endian payload length. Each payload
 is at most 64 KiB. There is no byte limit on the complete membership.
@@ -150,14 +167,14 @@ winning changes. They become visible and eligible for gossip immediately
 after the save. The receiver keeps the last ID to check ordering across
 batches, without accumulating changes for the whole stream.
 
-A disconnect, malformed batch or failed save ends the exchange. Earlier
-batches stay committed. A failed or incomplete batch has no effect. The next
-full sync starts from the beginning and skips writes for records already
-up to date. Only the end marker signals a complete stream.
+Each receiver advances its cursor only at the end marker for that direction.
+A disconnect, malformed batch or failed save leaves earlier batches committed
+and the interrupted direction's cursor unchanged. The next exchange retries
+from the previous cursor and skips writes for records already up to date.
 
 Each listener admits up to 16 concurrent exchanges. Connections close after
-10 seconds of inactivity or two minutes in total. All peers must speak the
-streaming protocol.
+10 seconds of inactivity or two minutes in total. All peers must use the
+cursor protocol. Upgrade the cluster together.
 
 ## Persistence and conflicts
 
@@ -176,7 +193,7 @@ nodes share a database, key records by `(clusterId, localNodeId, change.id)`.
   per nonempty batch. In one synchronous transaction, insert or replace each
   supplied record and leave all other rows intact. Roll back and throw if
   any write fails. The library publishes and gossips changes only after
-  `save` succeeds. A failed inbound write receives no reply.
+  `save` succeeds. A failed inbound write aborts the exchange.
 
 Startup builds the in-memory membership and contact maps in one pass, without
 buffering a separate array of records.

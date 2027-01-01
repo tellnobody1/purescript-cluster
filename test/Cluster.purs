@@ -14,7 +14,7 @@ import Data.Either (Either(..), isLeft)
 import Data.Foldable (for_)
 import Data.Map as Map
 import Data.Maybe (Maybe(..))
-import Data.Nullable (toMaybe)
+import Data.Nullable (notNull, null, toMaybe)
 import Data.Number as Number
 import Data.String.CodeUnits as String
 import Effect (Effect, foreachE)
@@ -49,7 +49,11 @@ wire :: Uint8Array -> Uint8Array -> Uint8Array -> Effect Unit
 wire header batch heartbeat = do
   let a = { id: "a", host: "127.0.0.1", port: 7946, revision: 1.0, removed: false }
       b = { id: "b", host: "", port: 0, revision: 4294967295.0, removed: true }
-  fixture Wire.syncHeaderCodec { clusterId: "test", sender: "a", recipient: "b" } header
+  fixture Wire.syncHeaderCodec
+    { clusterId: "test", sender: "a", recipient: "b"
+    , watermark: { generation: "00000000-0000-4000-8000-000000000001", sequence: 4294967296.0 }
+    , received: notNull { generation: "00000000-0000-4000-8000-000000000002", sequence: 42.0 }
+    } header
   fixture Wire.syncBatchCodec { changes: [ a, b ] } batch
   fixture Wire.heartbeatCodec
     { clusterId: "test", sender: "a", recipient: "b", nonce: "00000000-0000-4000-8000-000000000001"
@@ -98,10 +102,12 @@ framing = do
 
 stream :: Effect Unit
 stream = do
-  let header = { clusterId: "test", sender: "a", recipient: "b" }
+  let generation = "00000000-0000-4000-8000-000000000001"
+      header = { clusterId: "test", sender: "a", recipient: "b", watermark: { generation, sequence: 0.0 }, received: null }
       local = { clusterId: "test", nodeId: "b" }
-      sink = Sync.incoming local (Just "a")
-      unexpected _ = throw "Unexpected sync batch"
+      begin peer = pure (check (peer == header) "Unexpected peer header")
+      sink = Sync.incoming local (Just "a") begin
+      unexpected _ _ = throw "Unexpected sync batch"
       prefix = String.fromCharArray (Array.replicate 93 'x')
       entry i =
         { id: prefix <> show i, host: "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"
@@ -112,18 +118,17 @@ stream = do
         Just bytes -> do
           check (between 1 Sync.maxPayload (Bytes.length bytes)) "Unbounded sync payload"
           pure bytes
-  empty <- Sync.outgoing header Map.empty
-  first <- pull empty
+  first <- encode Wire.syncHeaderCodec header
+  empty <- Sync.outgoing (Sync.initial generation Map.empty) header
   end <- empty
   check (end == Nothing) "Empty membership produced a batch"
   receiver <- sink unexpected
   reject receiver.finish "Accepted stream without a header"
-  wrong <- Sync.incoming local (Just "other") unexpected
+  wrong <- Sync.incoming local (Just "other") begin unexpected
   reject (wrong.accept first) "Accepted an unexpected sync sender"
   receiver.accept first
-  sender <- receiver.finish
-  check (sender == "a") "Empty sync lost its sender"
-  duplicate <- sink (const (pure unit))
+  receiver.finish
+  duplicate <- sink (\_ _ -> pure unit)
   duplicate.accept first
   repeated <- encode Wire.syncBatchCodec { changes: [ entry 100 ] }
   duplicate.accept repeated
@@ -131,10 +136,10 @@ stream = do
   case Membership.fromChanges (map entry (Array.range 100 599)) of
     Nothing -> throw "Invalid sync fixture"
     Just table -> do
-      source <- Sync.outgoing header table
+      source <- Sync.outgoing (Sync.initial generation table) header
       received <- Ref.new Map.empty
-      target <- sink \batch -> Ref.modify_ (Map.union batch) received
-      pull source >>= target.accept
+      target <- sink \_ batch -> Ref.modify_ (Map.union batch) received
+      target.accept first
       pull source >>= target.accept
       partial <- Ref.read received
       check (between 1 499 (Map.size partial)) "First batch was not applied immediately"
@@ -142,7 +147,39 @@ stream = do
       result <- Ref.read received
       done <- source
       check (done == Nothing && result == table) "Missing records before the end marker"
-      void target.finish
+      target.finish
+
+-- Inbound and outbound connections to a peer can finish in either order.
+cursors :: Effect Unit
+cursors = do
+  let generation = "00000000-0000-4000-8000-000000000001"
+      other = "00000000-0000-4000-8000-000000000002"
+      next = "00000000-0000-4000-8000-000000000003"
+      local = { clusterId: "test", nodeId: "a" }
+      remote watermark = { clusterId: "test", sender: "b", recipient: "a", watermark, received: null }
+      initial = Sync.initial generation Map.empty
+  context <- Sync.session local (pure initial)
+  let start = _.header <$> Sync.offer context "b"
+      expect mark = do
+        sent <- start
+        check (toMaybe sent.received == Just mark) "A late completion rewound a peer cursor"
+  old <- start
+  Sync.complete context old (remote { generation: other, sequence: 9.0 })
+  Sync.complete context old (remote { generation: other, sequence: 8.0 })
+  expect { generation: other, sequence: 9.0 }
+  previous <- start
+  Sync.complete context previous (remote { generation: next, sequence: 0.0 })
+  Sync.complete context previous (remote { generation: other, sequence: 10.0 })
+  expect { generation: next, sequence: 0.0 }
+
+  let last = initial { watermark = { generation, sequence: 9007199254740991.0 } }
+      row = { id: "c", host: "", port: 0, revision: 1.0, removed: true }
+  fresh <- Sync.record Nothing last (Membership.merge last.table (Map.singleton row.id row))
+  check (fresh.watermark.generation /= generation) "Reused an exhausted generation"
+  source <- Sync.outgoing fresh ((remote { generation: next, sequence: 0.0 }) { received = notNull last.watermark })
+  payload <- source
+  check ((payload >>= toMaybe <<< Wire.syncBatchCodec.decode) == Just { changes: [ row ] })
+    "Sequence rollover lost the change"
 
 convergence :: Effect Unit
 convergence = do
@@ -237,6 +274,7 @@ verify header batch heartbeat = fromAff do
     wire header batch heartbeat
     framing
     stream
+    cursors
     convergence
     Gossip.verify
   persistence

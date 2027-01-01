@@ -5,6 +5,7 @@ import Prelude
 import Cluster.Frame as Frame
 import Cluster.Membership (Membership, Node)
 import Cluster.Sync as Sync
+import Cluster.Wire as Wire
 import Data.Either (Either(..))
 import Data.Foldable (traverse_)
 import Data.Map (Map)
@@ -17,6 +18,7 @@ import Effect.Exception (Error, catchException, error, throw)
 import Effect.Ref (Ref)
 import Effect.Ref as Ref
 import Effect.Uncurried (EffectFn1, mkEffectFn1)
+import Proto.Message (encode)
 import Proto.Uint8Array (Uint8Array)
 
 foreign import data Server :: Type
@@ -52,12 +54,17 @@ watch socket expire release = do
   onClose socket (cancel deadline *> release)
   idle socket 10000 expire
 
+sendHeader :: Socket -> Wire.SyncHeader -> Effect Unit
+sendHeader socket header = do
+  bytes <- encode Wire.syncHeaderCodec header
+  void (Frame.encode (Just bytes) >>= write socket)
+
 -- Bun's node:net queues the whole write even when it returns false. Wait
 -- for drain before pulling another batch. Yield between ready writes too,
 -- so a large exchange does not block the UDP listener.
-send :: Socket -> Sync.Identity -> String -> Membership -> Effect Unit -> Effect Unit
-send socket local recipient table sent = do
-  source <- Sync.outgoing { clusterId: local.clusterId, sender: local.nodeId, recipient } table
+send :: Socket -> Sync.Snapshot -> Wire.SyncHeader -> Effect Unit -> Effect Unit
+send socket snapshot peer sent = do
+  source <- Sync.outgoing snapshot peer
   let pump _ = catchException (const (destroy socket)) do
         closed <- destroyed socket
         unless closed do
@@ -79,10 +86,10 @@ close (Listener l) = do
   stop l.server
   Ref.read l.active >>= traverse_ destroy
 
--- A failed batch closes the connection. Only a complete request gets a
--- response, taken from the latest membership after all its batches.
-listen :: String -> Int -> Sync.Identity -> Effect Membership -> (Membership -> Effect Unit) -> Aff Listener
-listen host number local current applyBatch = makeAff \done -> do
+-- Exchange cursors before the first batch. Only a complete upload starts
+-- the return stream, using the same view that supplied our watermark.
+listen :: String -> Int -> Sync.Session -> (Wire.SyncHeader -> Membership -> Effect Unit) -> Aff Listener
+listen host number context applyBatch = makeAff \done -> do
   active <- Ref.new Map.empty
   serial <- Ref.new 0
   let accept socket = do
@@ -94,11 +101,14 @@ listen host number local current applyBatch = makeAff \done -> do
           key <- Ref.modify (_ + 1) serial
           Ref.modify_ (Map.insert key socket) active
           watch socket (destroy socket) (Ref.modify_ (Map.delete key) active)
-          sink <- Sync.incoming local Nothing applyBatch
-          receive <- Frame.reader sink.accept do
-            sender <- sink.finish
-            table <- current
-            send socket local sender table (finish socket)
+          let begin peer = do
+                local <- Sync.offer context peer.sender
+                sendHeader socket local.header
+                pure do
+                  Sync.complete context local.header peer
+                  send socket local.snapshot peer (finish socket)
+          sink <- Sync.incoming context.local Nothing begin applyBatch
+          receive <- Frame.reader sink.accept sink.finish
           onData socket $ mkEffectFn1 \chunk -> catchException abort do
             closed <- destroyed socket
             unless closed (receive chunk)
@@ -111,21 +121,28 @@ listen host number local current applyBatch = makeAff \done -> do
 
 -- Allocate the client before connect so cancellation covers dialing, all
 -- writes (including a suspended drain) and the response.
-request :: Node -> Sync.Identity -> Membership -> (Membership -> Effect Unit) -> Aff Unit
-request peer local table applyBatch =
+request :: Node -> Sync.Session -> (Wire.SyncHeader -> Membership -> Effect Unit) -> Aff Unit
+request peer context applyBatch =
   bracket (liftEffect newSocket) (liftEffect <<< destroy) \socket -> makeAff \done -> do
+    local <- Sync.offer context peer.id
     sent <- Ref.new false
-    sink <- Sync.incoming local (Just peer.id) applyBatch
     let failed err = destroy socket *> done (Left err)
-        start = send socket local peer.id table (Ref.write true sent)
-    receive <- Frame.reader sink.accept (sink.finish *> done (Right unit))
+        uploaded = do
+          ready <- Ref.read sent
+          unless ready (throw "Unexpected response during cluster upload")
+        begin remote = do
+          send socket local.snapshot remote (Ref.write true sent)
+          pure do
+            uploaded
+            Sync.complete context local.header remote
+            done (Right unit)
+    sink <- Sync.incoming context.local (Just peer.id) begin \remote batch ->
+      uploaded *> applyBatch remote batch
+    receive <- Frame.reader sink.accept sink.finish
     onError socket (mkEffectFn1 failed)
     watch socket (failed (error "Cluster sync timed out")) (failed (error "Incomplete cluster response"))
     onData socket $ mkEffectFn1 \chunk -> catchException failed do
       closed <- destroyed socket
-      unless closed do
-        ready <- Ref.read sent
-        unless ready (throw "Unexpected response during cluster upload")
-        receive chunk
-    catchException failed (connect socket peer.host peer.port (catchException failed start))
+      unless closed (receive chunk)
+    catchException failed (connect socket peer.host peer.port (catchException failed (sendHeader socket local.header)))
     pure (effectCanceler (destroy socket))

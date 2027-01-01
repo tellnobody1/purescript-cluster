@@ -3,13 +3,16 @@ module Test.Cluster.Tcp (verify) where
 import Prelude
 
 import Cluster.Frame as Frame
+import Cluster.Sync as Sync
 import Cluster.Tcp as Tcp
 import Cluster.Wire as Wire
 import Control.Parallel (parOneOf)
 import Control.Promise (Promise, toAffE)
+import Data.Array as Array
 import Data.Foldable (for_)
 import Data.Map as Map
 import Data.Maybe (Maybe(..))
+import Data.Nullable (notNull, null)
 import Effect (Effect)
 import Effect.AVar as Signal
 import Effect.Aff (Aff, Milliseconds(..), bracket, delay, error, throwError)
@@ -56,7 +59,9 @@ raw port chunks sendFin = do
 
 verify :: Aff Unit
 verify = do
-  let request = { clusterId: "test", sender: "client", recipient: "server" }
+  let generation n = "00000000-0000-4000-8000-00000000000" <> show n
+      watermark = { generation: generation 1, sequence: 2.0 }
+      request = { clusterId: "test", sender: "client", recipient: "server", watermark, received: null }
       serverId = { clusterId: request.clusterId, nodeId: request.recipient }
       clientId = { clusterId: request.clusterId, nodeId: request.sender }
       header msg = encode Wire.syncHeaderCodec msg >>= liftEffect <<< Frame.encode <<< Just
@@ -67,25 +72,29 @@ verify = do
       onlyB = Map.singleton b.id b
       complete = Map.union onlyA onlyB
   start <- header request
-  answer <- header (request { sender = "server", recipient = "client" })
+  answer <- header (request { sender = "server", recipient = "client"
+    , watermark = { generation: generation 2, sequence: 0.0 } })
   first <- batch [ a ]
   second <- batch [ b ]
-  both <- batch [ a, b ]
   finish <- liftEffect (Frame.encode Nothing)
   table <- liftEffect (Ref.new Map.empty)
+  session <- liftEffect $ Sync.session serverId (Sync.initial (generation 2) <$> Ref.read table)
   calls <- liftEffect (Ref.new [])
-  let handle incoming = do
+  let handle _ incoming = do
         Ref.modify_ (_ <> [ incoming ]) calls
         Ref.modify_ (Map.union incoming) table
       expectBatches expected = do
         accepted <- liftEffect (Ref.read calls)
         unless (accepted == expected) $ throwError (error "Unexpected TCP request batches")
         liftEffect (Ref.write [] calls)
-  bracket (Tcp.listen host 0 serverId (Ref.read table) handle) (liftEffect <<< Tcp.close) \server -> do
+  bracket (Tcp.listen host 0 session handle) (liftEffect <<< Tcp.close) \server -> do
     port <- liftEffect (Tcp.port server)
     let reject frames sendFin expected = do
           reply <- raw port [ Bytes.concatAll frames ] sendFin
-          unless (Bytes.length reply == 0) $ throwError (error "Invalid stream received a response")
+          -- A reset can preempt the handshake. A rejected stream must
+          -- never receive batches, an end marker or an advanced cursor.
+          unless (Bytes.length reply == 0 || (Array.head frames == Just start && reply == answer)) $
+            throwError (error "Invalid stream received an unexpected response")
           expectBatches expected
     -- Every valid batch survives an incomplete or invalid suffix. A bad
     -- record rejects its whole frame, including earlier records in it.
@@ -98,24 +107,37 @@ verify = do
     invalid <- batch [ b, b { id = "c", port = 0 } ]
     reject [ start, first, invalid, second, finish ] false [ onlyA ]
     reject [ finish ] false []
-    for_ [ request { clusterId = "other" }, request { sender = "server" }, request { recipient = "other" } ] \wrong -> do
+    for_ [ request { clusterId = "other" }, request { sender = "server" }, request { recipient = "other" }
+         , request { watermark = watermark { generation = "" } }
+         , request { watermark = watermark { sequence = -1.0 } }
+         , request { received = notNull (watermark { sequence = -1.0 }) } ] \wrong -> do
       bad <- header wrong
       reject [ bad, first, finish ] false []
 
     -- The first two writes split the header length and payload. The final
-    -- write also contains two complete batches and the end marker.
-    liftEffect (Ref.write Map.empty table)
+    -- write also contains two complete batches and the end marker. The
+    -- reply uses the table captured when the headers were exchanged.
+    liftEffect (Ref.write onlyB table)
     let stream = Bytes.concatAll [ start, first, second, finish ]
     reply <- raw port
       [ Bytes.slice stream 0 1, Bytes.slice stream 1 6, Bytes.slice stream 6 (Bytes.length stream) ] false
-    unless (reply == Bytes.concatAll [ answer, both, finish ]) $
+    unless (reply == Bytes.concatAll [ answer, second, finish ]) $
       throwError (error "Failed to reassemble fragmented and coalesced frames")
     expectBatches [ onlyA, onlyB ]
 
     let peer = { id: "server", host, port }
-    for_ [ Map.empty, complete ] \local -> do
-      received <- liftEffect (Ref.new [])
-      Tcp.request peer clientId local \incoming -> Ref.modify_ (_ <> [ incoming ]) received
-      expectBatches (if Map.isEmpty local then [] else [ complete ])
-      batches <- liftEffect (Ref.read received)
-      unless (batches == [ complete ]) $ throwError (error "Missing TCP response batch")
+        client n local = liftEffect $ Sync.session clientId (pure (Sync.initial (generation n) local))
+        exchange local upload download = do
+          received <- liftEffect (Ref.new [])
+          Tcp.request peer local \_ incoming -> Ref.modify_ (_ <> [ incoming ]) received
+          expectBatches upload
+          batches <- liftEffect (Ref.read received)
+          unless (batches == download) $ throwError (error "Unexpected TCP response batches")
+    empty <- client 3 Map.empty
+    exchange empty [] [ complete ]
+    -- A completed sequence zero is distinct from having no cursor.
+    firstClient <- client 4 complete
+    exchange firstClient [ complete ] [ complete ]
+    exchange firstClient [] []
+    restarted <- client 5 complete
+    exchange restarted [ complete ] [ complete ]
