@@ -2,7 +2,7 @@
 
 Dynamo-style membership for a small group of storage nodes running PureScript on Bun.
 The library binds UDP and TCP on one port and uses [Protobuf](cluster.proto) for both.
-It owns the sockets. The host supplies a durable snapshot store and calls `gossip`
+It owns the sockets. The host supplies a durable membership store and calls `gossip`
 on a timer. Placement, replication and data migration belong to the storage service.
 
 Use a trusted private network. The wire protocol has no encryption or peer
@@ -25,9 +25,10 @@ dynamo-cluster:
 
 ## Run a node
 
-This loopback example keeps a snapshot in memory. Use a durable store in a
-deployment. The example imports `aff`, `effect`, `maybe`, `prelude`, `refs` and
-`tailrec` in addition to `dynamo-cluster`.
+This loopback example keeps one record per member ID in memory. Use a durable
+store in a deployment. The example imports `aff`, `arrays`, `effect`,
+`foldable-traversable`, `ordered-collections`, `prelude`, `refs` and `tailrec`
+in addition to `dynamo-cluster`.
 
 ```purescript
 module Example where
@@ -35,25 +36,33 @@ module Example where
 import Prelude
 import Cluster as Cluster
 import Control.Monad.Rec.Class (forever)
-import Data.Maybe (Maybe(..))
+import Data.Array as Array
+import Data.Foldable (foldl)
+import Data.Map as Map
 import Effect (Effect)
 import Effect.Aff (Aff, Milliseconds(..), bracket, delay)
 import Effect.Class (liftEffect)
 import Effect.Ref as Ref
 
+memoryStore :: Effect Cluster.Storage
+memoryStore = do
+  rows <- Ref.new Map.empty
+  let upsert table change = Map.insert change.id change table
+  pure
+    { load: Array.fromFoldable <$> Ref.read rows
+    , save: \changes -> Ref.modify_ (\table -> foldl upsert table changes) rows
+    }
+
 options :: Effect Cluster.Config
 options = do
-  saved <- Ref.new Nothing
+  storage <- memoryStore
   pure
     { clusterId: "local"
     , nodeId: "b"
     , host: "127.0.0.1"
     , port: 7947
     , seeds: [ { id: "a", host: "127.0.0.1", port: 7946 } ]
-    , storage:
-        { load: Ref.read saved
-        , save: \bytes -> Ref.write (Just bytes) saved
-        }
+    , storage
     }
 
 admitB :: Cluster.Cluster -> Effect Unit
@@ -137,13 +146,24 @@ streaming protocol.
 
 ## Persistence and conflicts
 
-Give each node its own atomic snapshot store. `load` returns `Nothing` on first
-use and `Just bytes` on restart. `save` must synchronously replace the snapshot
-or throw. Never reenter the cluster from a storage callback. A failed save leaves
-the previous view intact. Inbound updates that fail to persist receive no reply.
-The store receives a Protobuf `Snapshot` with a CRC32 checksum over the encoded
-`State`. Startup rejects invalid checksums, malformed records, mismatched node
-or cluster IDs, and unwrapped `State` bytes.
+Bind `Cluster.Storage` to one cluster ID and local node ID. The host is
+responsible for that identity binding, data integrity and atomic writes. If
+nodes share a database, key records by `(clusterId, localNodeId, change.id)`.
+
+- `load :: Effect (Array Change)` runs once at startup. Return the latest
+  record for each member ID, including removals, or `[]` for a new node.
+  Throw on a read failure or identity mismatch. Duplicate IDs, invalid records
+  and revisions outside the integer range 1–4294967295 prevent startup.
+- `save :: Array Change -> Effect Unit` receives only changed records, once
+  per nonempty batch. In one synchronous transaction, insert or replace each
+  supplied record and leave all other rows intact. Roll back and throw if
+  any write fails. The library publishes and gossips changes only after
+  `save` succeeds. A failed inbound write receives no reply.
+
+Each `Cluster.Change` contains `id`, `host`, `port`, `revision` and `removed`.
+Persist a removal as a record with `removed = true`, an empty host and port
+zero. Never reenter the cluster from a storage callback. Reachability changes
+and repeated updates produce no writes.
 
 Each explicit change advances a per-ID revision. The highest revision wins.
 IPv6 addresses are normalized before comparison. Repeating the same join or
@@ -153,10 +173,6 @@ The library keeps removal records indefinitely so stale peers cannot
 resurrect old membership. Rejoin through a peer that has seen the removal.
 Sequence changes to the same ID and wait for convergence before relying on their
 order. The protocol provides eventual convergence without a cluster-wide commit.
-
-Plan memory for the membership table, staged changes and retained removals.
-Local persistence still encodes the full checksummed snapshot on each commit.
-Size the store for the combined membership after partitions heal.
 
 ## Develop
 

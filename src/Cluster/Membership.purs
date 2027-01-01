@@ -1,11 +1,10 @@
 module Cluster.Membership
-  ( Node, Endpoint, Membership, Update, validId, validHost, canonicalHost, sameHost, validEndpoint
-  , normalizeChange, fromChanges, wins, merge, change, contacts, nextPeer
+  ( Node, Endpoint, Change, Membership, Update, validId, validHost, canonicalHost, sameHost, validEndpoint
+  , normalizeChange, fromChanges, wins, merge, change, updateContact, nextPeer
   ) where
 
 import Prelude
 
-import Cluster.Wire (Change)
 import Control.Alt ((<|>))
 import Data.Array as Array
 import Data.Either (Either(..))
@@ -13,11 +12,13 @@ import Data.Foldable (all)
 import Data.Map (Map)
 import Data.Map as Map
 import Data.Maybe (Maybe(..), fromMaybe)
+import Data.Number as Number
 import Data.String (Pattern(..), contains)
 import Data.String.CodeUnits as String
 
 type Node = { id :: String, host :: String, port :: Int }
 type Endpoint = { host :: String, port :: Int }
+type Change = { id :: String, host :: String, port :: Int, revision :: Number, removed :: Boolean }
 type Membership = Map String Change
 type Update = { table :: Membership, changes :: Array Change }
 
@@ -48,9 +49,14 @@ validEndpoint :: forall r. { host :: String, port :: Int | r } -> Boolean
 validEndpoint node = validHost node.host && between 1 65535 node.port
   && node.host /= "0.0.0.0" && canonicalHost node.host /= "::"
 
+-- Stored revisions must also fit the unsigned 32-bit wire field.
+maxRevision :: Number
+maxRevision = 4294967295.0
+
 normalizeChange :: Change -> Maybe Change
 normalizeChange entry
-  | not (validId entry.id && entry.revision > 0.0) = Nothing
+  | not (validId entry.id && between 1.0 maxRevision entry.revision) = Nothing
+  | Number.floor entry.revision /= entry.revision = Nothing
   | entry.removed = if entry.host == "" && entry.port == 0 then Just entry else Nothing
   | validEndpoint entry = Just (entry { host = canonicalHost entry.host })
   | otherwise = Nothing
@@ -85,7 +91,7 @@ change id endpoint table
   | not (all validEndpoint endpoint) = Left "Invalid node endpoint"
   | otherwise = case Map.lookup id table of
       Just old | old.host == host && old.port == port -> Right { table, changes: [] }
-      Just old | old.revision == 4294967295.0 -> Left "Membership revision exhausted"
+      Just old | old.revision == maxRevision -> Left "Membership revision exhausted"
       Just old -> update (old.revision + 1.0)
       Nothing -> update 1.0
   where
@@ -97,10 +103,11 @@ change id endpoint table
 
 -- A configured seed remains a contact after mutual removal. Unreachable
 -- peers stay in the rotation so a later heartbeat can detect recovery.
-contacts :: String -> Map String Node -> Membership -> Map String Node
-contacts self seeds table = Map.delete self (Map.union (Map.mapMaybe active table) seeds)
-  where
-  active entry = if entry.removed then Nothing else Just { id: entry.id, host: entry.host, port: entry.port }
+updateContact :: String -> Map String Node -> Map String Node -> Change -> Map String Node
+updateContact self seeds peers entry
+  | entry.id == self = peers
+  | entry.removed = Map.alter (const (Map.lookup entry.id seeds)) entry.id peers
+  | otherwise = Map.insert entry.id { id: entry.id, host: entry.host, port: entry.port } peers
 
 nextPeer :: String -> Map String Node -> Maybe Node
 nextPeer cursor peers = _.value <$> (Map.lookupGT cursor peers <|> Map.findMin peers)

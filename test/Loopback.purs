@@ -11,16 +11,17 @@ import Data.Array as Array
 import Data.Either (isLeft)
 import Data.Foldable (any, fold, for_)
 import Data.Map as Map
-import Data.Maybe (Maybe(..), maybe)
 import Data.Nullable (toMaybe)
 import Effect (Effect)
 import Effect.Aff (Aff, attempt, bracket, error, throwError)
 import Effect.Class (liftEffect)
+import Effect.Exception (throw)
 import Effect.Ref as Ref
 import Effect.Uncurried (EffectFn4, mkEffectFn4)
 import Proto.Message (encode)
 import Proto.Uint8Array (Uint8Array)
 import Proto.Uint8Array as Bytes
+import Test.Cluster.Store (store)
 
 type Peer = { cluster :: Cluster, node :: Node }
 
@@ -30,24 +31,21 @@ host = "127.0.0.1"
 config :: String -> Array Node -> Cluster.Config
 config nodeId seeds =
   { clusterId: "test", nodeId, seeds, host, port: 0
-  , storage: { load: pure Nothing, save: const (pure unit) }
+  , storage: { load: pure [], save: const (pure unit) }
   }
 
 withPeer :: Cluster.Config -> (Peer -> Aff Unit) -> Aff Unit
 withPeer opts use = bracket (Cluster.open opts) (liftEffect <<< Cluster.close) \cluster ->
   use { cluster, node: { id: opts.nodeId, host: opts.host, port: Cluster.port cluster } }
 
-active :: Node -> Wire.Change
+active :: Node -> Cluster.Change
 active node = { id: node.id, host: node.host, port: node.port, revision: 1.0, removed: false }
 
-removed :: String -> Wire.Change
+removed :: String -> Cluster.Change
 removed id = { id, host: "", port: 0, removed: true, revision: 2.0 }
 
-withRestored :: Cluster.Config -> Array Wire.Change -> (Peer -> Aff Unit) -> Aff Unit
-withRestored opts changes use = do
-  bytes <- encode Wire.stateCodec { clusterId: opts.clusterId, nodeId: opts.nodeId, changes }
-  saved <- liftEffect (Wire.snapshot bytes)
-  withPeer (opts { storage = opts.storage { load = pure (Just saved) } }) use
+withRestored :: Cluster.Config -> Array Cluster.Change -> (Peer -> Aff Unit) -> Aff Unit
+withRestored opts changes = withPeer (opts { storage = opts.storage { load = pure changes } })
 
 check :: Boolean -> String -> Aff Unit
 check ok reason = unless ok (throwError (error reason))
@@ -105,8 +103,8 @@ repair = withPeer (config "a" []) \a -> withPeer (config "b" [ a.node ]) \b -> d
   expectHealth b "a" Unreachable
   expectIds b [ "a", "b" ]
   let changes = [ removed "b" ] <> map (removed <<< append "old-" <<< show) (Array.range 1 500)
-  bytes <- encode Wire.stateCodec { clusterId: "test", nodeId: "a", changes }
-  check (Bytes.length bytes > 1200) "TCP test snapshot must exceed a datagram"
+  bytes <- encode Wire.syncBatchCodec { changes }
+  check (Bytes.length bytes > 1200) "TCP repair must exceed a datagram"
   withRestored ((config "a" []) { port = a.node.port }) changes \restarted -> do
     for_ (Array.range 3 30) \_ -> Cluster.gossip b.cluster
     expectHealth b "a" Reachable
@@ -142,16 +140,29 @@ movedSeeds = withPeer (config "a" []) \oldA -> withPeer (config "b" []) \oldB ->
 concurrentRejoin :: Aff Unit
 concurrentRejoin = withRestored (config "b" []) [ removed "b", removed "c" ] \b -> do
   liftEffect $ Cluster.join b.cluster b.node
-  writes <- liftEffect (Ref.new 0)
-  let old = [ active b.node, active { id: "c", host, port: 7946 } ]
-      opts = config "a" []
-      save _ = Ref.modify_ (_ + 1) writes
-  withRestored (opts { storage = opts.storage { save = save } }) old \a -> do
+  saved <- liftEffect $ store [ active b.node, active { id: "c", host, port: 7946 }, removed "d" ]
+  withPeer ((config "a" []) { storage = saved.storage }) \a -> do
     Cluster.gossip a.cluster
     expectIds a [ "b" ]
     expectHealth a "b" Reachable
-    count <- liftEffect $ Ref.read writes
-    check (count == 1) "Gossip persisted intermediate state"
+    writes <- liftEffect saved.writes
+    check (writes == [ [ (active b.node) { revision = 3.0 }, removed "c" ] ])
+      "Expected one batch containing only the two winning records"
+
+-- The server must not publish or acknowledge a batch that failed to persist.
+failedSave :: Aff Unit
+failedSave = do
+  attempted <- liftEffect (Ref.new [])
+  let old = active { id: "c", host, port: 7946 }
+      save rows = Ref.write rows attempted *> throw "disk full"
+      storage = { load: pure [ old ], save }
+  withPeer ((config "a" []) { storage = storage }) \a -> do
+    let changes = Map.insert "d" (removed "d") (Map.singleton "c" (removed "c"))
+    result <- attempt (Tcp.request a.node { clusterId: "test", nodeId: "b" } changes)
+    rows <- liftEffect (Ref.read attempted)
+    check (rows == [ removed "c", removed "d" ]) "Missing write attempt for incoming batch"
+    check (isLeft result) "Acknowledged a failed membership write"
+    expectIds a [ "c" ]
 
 -- A restored seed sends empty ACKs. B must choose its successor C for both
 -- transports and carry the successful probe through initial discovery.
@@ -227,35 +238,35 @@ tcpOnly = withPeer (config "a" []) \a -> do
     expectIds a [ "b", "c" ]
     expectHealth a "b" Unreachable
 
--- B sends more than 4 MiB of tombstones. A's live record sorts last in
--- the return stream, so B cannot learn it from an incomplete response.
+-- A sends more than 4 MiB of tombstones. B's live record sorts last in
+-- the return stream, so A cannot learn it from an incomplete response.
 largeSync :: Aff Unit
 largeSync = do
   let prefix = fold (Array.replicate 91 "x")
       changes = map (removed <<< append prefix <<< show) (Array.range 10000 48999)
       last = active { id: "z", host, port: 7946 }
-      store = do
-        writes <- Ref.new 0
-        saved <- Ref.new Nothing
-        let save bytes = Ref.write (Just bytes) saved *> Ref.modify_ (_ + 1) writes
-        pure { writes, storage: { load: Ref.read saved, save } }
-  receiver <- liftEffect store
-  sender <- liftEffect store
-  let optsA = (config "a" []) { storage = receiver.storage }
-      optsB seeds = (config "b" seeds) { storage = sender.storage }
-  withRestored optsA [ last ] \a ->
-    withRestored (optsB [ a.node ]) changes \b -> do
-      Cluster.gossip b.cluster
-      expectIds b [ "z" ]
+  -- Every tombstone has the same encoded length.
+  sample <- encode Wire.syncBatchCodec { changes: Array.take 1 changes }
+  check (Bytes.length sample * Array.length changes > 4 * 1024 * 1024) "Expected over 4 MiB of records"
+  receiver <- liftEffect (store [ last ])
+  sender <- liftEffect (store changes)
+  let optsA seed = (config "a" [ seed ]) { storage = sender.storage }
+      optsB = (config "b" []) { storage = receiver.storage }
+  withPeer optsB \b -> do
+    withPeer (optsA b.node) \a -> do
+      Cluster.gossip a.cluster
+      expectIds a [ "z" ]
+    -- A fresh connection forces another full exchange with identical records.
+    withPeer (optsA b.node) \restarted -> do
+      expectIds restarted [ "z" ]
+      Cluster.gossip restarted.cluster
+  sent <- liftEffect sender.writes
+  received <- liftEffect receiver.writes
+  check (sent == [ [ last ] ]) "The sender rewrote unchanged tombstones"
+  check (received == [ changes ]) "Expected one batch of missing tombstones"
   for_ [ receiver, sender ] \side -> do
-    count <- liftEffect $ Ref.read side.writes
-    check (count == 1) "Expected one durable write for the complete TCP stream"
-  saved <- liftEffect receiver.storage.load
-  received <- maybe (throwError (error "Missing or corrupt snapshot")) pure (saved >>= Wire.restore)
-  check (Bytes.length received > 4 * 1024 * 1024) "Expected a state larger than 4 MiB"
-  let state = toMaybe (Wire.stateCodec.decode received)
-  check (map _.changes state == Just (Array.snoc changes last)) "Missing records after streaming"
-  withPeer (optsB []) \restarted -> expectIds restarted [ "z" ]
+    rows <- liftEffect side.storage.load
+    check (rows == Array.snoc changes last) "Missing records after sync and restart"
 
 mutualRemoval :: Aff Unit
 mutualRemoval = withPeer (config "a" []) \a -> withPeer (config "b" [ a.node ]) \b -> do
@@ -276,6 +287,7 @@ verify = do
   repair
   movedSeeds
   concurrentRejoin
+  failedSave
   bootstrap
   udpOnly
   tcpOnly

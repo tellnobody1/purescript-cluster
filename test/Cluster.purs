@@ -15,6 +15,7 @@ import Data.Foldable (for_)
 import Data.Map as Map
 import Data.Maybe (Maybe(..))
 import Data.Nullable (toMaybe)
+import Data.Number as Number
 import Data.String.CodeUnits as String
 import Effect (Effect)
 import Effect.Aff (Aff, attempt, bracket)
@@ -27,6 +28,7 @@ import Proto.Uint8Array (Uint8Array)
 import Proto.Uint8Array as Bytes
 import Test.Cluster.Gossip as Gossip
 import Test.Cluster.Loopback as Loopback
+import Test.Cluster.Store (store)
 import Test.Cluster.Tcp as Tcp
 
 check :: Boolean -> String -> Effect Unit
@@ -164,19 +166,26 @@ convergence = do
 
 persistence :: Aff Unit
 persistence = do
-  saved <- liftEffect $ Ref.new Nothing
-  writes <- liftEffect $ Ref.new 0
-  let save bytes = Ref.write (Just bytes) saved *> Ref.modify_ (_ + 1) writes
-      storage = { load: Ref.read saved, save }
-      a = { id: "a", host: "127.0.0.1", port: 8000 }
+  { storage, writes } <- liftEffect (store [])
+  let a = { id: "a", host: "127.0.0.1", port: 8000 }
       b = { id: "b", host: "127.0.0.1", port: 8001 }
+      active node = { id: node.id, host: node.host, port: node.port, revision: 1.0, removed: false }
+      removed = { id: a.id, host: "", port: 0, revision: 2.0, removed: true }
       config = { clusterId: "test", nodeId: "a", host: a.host, port: 0, seeds: [ b ], storage }
       withNode opts use = bracket (Cluster.open opts) (liftEffect <<< Cluster.close) (liftEffect <<< use)
       rejectOpen opts label = do
         result <- attempt (withNode opts (const (pure unit)))
         liftEffect $ check (isLeft result) label
-      rejectSnapshot bytes = rejectOpen (config { storage = storage { load = pure (Just bytes) } })
+      loading load = config { storage = storage { load = load } }
   rejectOpen (config { seeds = [ b, b ] }) "Duplicate seed IDs"
+  rejectOpen (loading (throw "unavailable")) "Failed load treated as an empty store"
+  for_ [ [ active a, active a ], [ active a, removed ], [ removed { port = 1 } ]
+       , [ (active b) { host = "" } ], [ (active b) { id = "" } ] ] \bad ->
+    rejectOpen (loading (pure bad)) "Invalid or duplicate record loaded"
+  for_ [ -1.0, 0.0, 1.5, 4294967296.0, Number.nan, Number.infinity ] \revision ->
+    rejectOpen (loading (pure [ removed { revision = revision } ])) "Invalid stored revision loaded"
+  withNode (loading (pure [ removed { revision = 4294967295.0 } ])) \cluster ->
+    reject (Cluster.join cluster a) "Rejoin wrapped an exhausted revision"
   withNode config \cluster -> do
     for_ [ "", "localhost", "0.0.0.0", "::", "0:0:0:0:0:0:0:0", "https://a/" ] \host ->
       reject (Cluster.join cluster (a { host = host })) "Accepted an invalid peer host"
@@ -189,46 +198,24 @@ persistence = do
     Cluster.join cluster a
     Cluster.remove cluster a.id
     Cluster.remove cluster a.id
-    count <- Ref.read writes
-    check (count == 3) "Repeated admin operations rewrote the snapshot"
+    batches <- writes
+    check (batches == [ [ active b ], [ active a ], [ removed ] ]) "Unexpected admin writes"
   withNode config \restored -> do
-    active <- Cluster.members restored
-    check (active == [ { id: b.id, host: b.host, port: b.port, reachability: Unknown } ])
+    members <- Cluster.members restored
+    check (members == [ { id: b.id, host: b.host, port: b.port, reachability: Unknown } ])
       "Incorrect restored membership"
+    previous <- writes
+    check (Array.length previous == 3) "Opening rewrote stored records"
     Cluster.join restored a
-    bytes <- Ref.read saved
-    let revision = do
-          raw <- bytes >>= Wire.restore
-          state <- toMaybe (Wire.stateCodec.decode raw)
-          table <- Membership.fromChanges state.changes
-          _.revision <$> Map.lookup a.id table
-    check (revision == Just 3.0) "Restart lost the removal or re-added self"
-  rejectOpen (config { nodeId = "b" }) "Restored another node's state"
-  rejectOpen (config { clusterId = "other" }) "Restored a foreign cluster"
+    rows <- storage.load
+    check (rows == [ (active a) { revision = 3.0 }, active b ])
+      "Rejoin lost a removal revision or overwrote an unrelated record"
   let failed = storage { save = \_ -> throw "disk full" }
   withNode (config { storage = failed }) \blocked -> do
     before <- Cluster.members blocked
     reject (Cluster.remove blocked b.id) "Failed write reported success"
     after <- Cluster.members blocked
     check (before == after) "Published a change after failed persistence"
-  let active = { id: a.id, host: a.host, port: a.port, revision: 1.0, removed: false }
-      removed = { id: b.id, host: "", port: 0, revision: 2.0, removed: true }
-      state changes = { clusterId: config.clusterId, nodeId: config.nodeId, changes }
-  prefix <- encode Wire.stateCodec (state [ active ])
-  raw <- encode Wire.stateCodec (state [ active, removed ])
-  altered <- encode Wire.stateCodec (state [ active, removed { id = "c" } ])
-  wrapped <- liftEffect (Wire.snapshot raw)
-  -- This small fixture has a one-byte field tag and a one-byte length.
-  -- Alter one ID byte, leaving a valid State with a stale CRC.
-  let boundary = 2 + Bytes.length prefix
-      damaged = Bytes.concatAll
-        [ Bytes.slice wrapped 0 2, altered
-        , Bytes.slice wrapped (2 + Bytes.length raw) (Bytes.length wrapped)
-        ]
-  rejectSnapshot raw "Accepted unwrapped State as a snapshot"
-  rejectSnapshot (Bytes.slice wrapped 0 boundary) "Truncation silently dropped a removal"
-  rejectSnapshot damaged "Accepted snapshot with a corrupt member ID"
-  rejectSnapshot (Bytes.fromArray [ 255 ]) "Corrupt snapshot treated as an empty cluster"
 
 verify :: Uint8Array -> Uint8Array -> Uint8Array -> Effect (Promise Unit)
 verify header batch heartbeat = fromAff do

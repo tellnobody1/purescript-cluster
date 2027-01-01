@@ -2,7 +2,8 @@ module Cluster.Gossip (Queue, empty, enqueue, packet, maxDatagram) where
 
 import Prelude
 
-import Cluster.Wire (Change, Heartbeat, heartbeatCodec)
+import Cluster.Membership (Change)
+import Cluster.Wire (Heartbeat, heartbeatCodec)
 import Data.Array as Array
 import Data.Maybe (Maybe(..))
 import Data.Nullable (toMaybe)

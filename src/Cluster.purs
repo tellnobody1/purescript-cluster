@@ -1,5 +1,5 @@
 module Cluster
-  ( Cluster, Config, Node, Member, Reachability(..)
+  ( Cluster, Config, Storage, Change, Node, Member, Reachability(..)
   , open, close, port, join, remove, members, gossip
   ) where
 
@@ -11,7 +11,6 @@ import Cluster.Membership as Membership
 import Cluster.Sync as Sync
 import Cluster.Tcp as Tcp
 import Cluster.Udp as Udp
-import Cluster.Wire as Wire
 import Control.Parallel (parOneOf)
 import Data.Array as Array
 import Data.Either (either, hush)
@@ -19,7 +18,6 @@ import Data.Foldable (all, foldl, for_, traverse_)
 import Data.Map (Map)
 import Data.Map as Map
 import Data.Maybe (Maybe(..), fromMaybe, isJust, maybe)
-import Data.Nullable (toMaybe)
 import Data.Tuple (Tuple(..))
 import Effect (Effect)
 import Effect.AVar (AVar)
@@ -31,10 +29,17 @@ import Effect.Exception (throw)
 import Effect.Random (randomInt)
 import Effect.Ref (Ref)
 import Effect.Ref as Ref
-import Proto.Message (encode)
-import Proto.Uint8Array (Uint8Array)
 
 type Node = Membership.Node
+
+type Change = Membership.Change
+
+-- Bind the store to one cluster and local node. Load one row per ID,
+-- including tombstones. Save must atomically upsert the supplied rows.
+type Storage =
+  { load :: Effect (Array Change)
+  , save :: Array Change -> Effect Unit
+  }
 
 data Reachability = Unknown | Reachable | Unreachable
 
@@ -48,7 +53,7 @@ type Config =
   , host :: String
   , port :: Int
   , seeds :: Array Node
-  , storage :: { load :: Effect (Maybe Uint8Array), save :: Uint8Array -> Effect Unit }
+  , storage :: Storage
   }
 
 type View =
@@ -81,18 +86,10 @@ identityOf { clusterId, nodeId } = { clusterId, nodeId }
 
 loadView :: Config -> Map String Node -> Effect View
 loadView config seeds = do
-  let view table = { table, health: Map.empty, contacts: Membership.contacts config.nodeId seeds table }
-      restore state
-        | state.clusterId == config.clusterId && state.nodeId == config.nodeId =
-            Membership.fromChanges state.changes
-        | otherwise = Nothing
-  config.storage.load >>= case _ of
-    Nothing -> pure (view Map.empty)
-    Just stored -> do
-      encoded <- maybe (throw "Invalid snapshot or checksum") pure (Wire.restore stored)
-      case toMaybe (Wire.stateCodec.decode encoded) >>= restore of
-        Just table -> pure (view table)
-        Nothing -> throw "Invalid membership snapshot or mismatched cluster or node ID"
+  records <- config.storage.load
+  table <- maybe (throw "Invalid or duplicate membership records") pure (Membership.fromChanges records)
+  let contacts = foldl (Membership.updateContact config.nodeId seeds) (Map.delete config.nodeId seeds) table
+  pure { table, contacts, health: Map.empty }
 
 -- Opening a node never enrolls it. Bind TCP first so port zero can select
 -- the same ephemeral port for both sockets. Clean up on partial startup.
@@ -142,14 +139,11 @@ ensureOpen core = do
   closed <- Signal.tryRead core.closed
   when (isJust closed) (throw "Cluster is closed")
 
--- Only committed changes enter the resend queue. Retransmissions and stale
--- snapshots neither reset the budget nor extend the lifetime of a change.
+-- Only a successful batch may affect membership, contacts or gossip.
 commit :: Core -> View -> Membership.Update -> Effect Unit
 commit core old { table, changes } = unless (Array.null changes) do
-  let { clusterId, nodeId } = core.config
-  encoded <- encode Wire.stateCodec { clusterId, nodeId, changes: Array.fromFoldable table }
-  Wire.snapshot encoded >>= core.config.storage.save
-  let contacts = Membership.contacts core.config.nodeId core.seeds table
+  core.config.storage.save changes
+  let contacts = foldl (Membership.updateContact core.config.nodeId core.seeds) old.contacts changes
       health = foldl (\acc entry -> Map.delete entry.id acc) old.health changes
   Ref.modify_ (Gossip.enqueue changes) core.queue
   Ref.write { table, contacts, health } core.view

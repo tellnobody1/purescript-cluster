@@ -17,6 +17,7 @@
             "lists",
             "maybe",
             "nullable",
+            "numbers",
             "ordered-collections",
             "parallel",
             "prelude",

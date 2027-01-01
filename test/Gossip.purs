@@ -3,7 +3,8 @@ module Test.Cluster.Gossip (verify) where
 import Prelude
 
 import Cluster.Gossip (Queue, empty, enqueue, maxDatagram, packet)
-import Cluster.Wire (Change, Heartbeat, heartbeatCodec)
+import Cluster.Membership (Change)
+import Cluster.Wire (Heartbeat, heartbeatCodec)
 import Data.Array as Array
 import Data.Maybe (Maybe(..))
 import Data.Nullable (toMaybe)

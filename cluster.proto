@@ -9,19 +9,6 @@ message Change {
   bool removed = 5;
 }
 
-// Complete local membership, encoded inside Snapshot.
-message State {
-  string cluster_id = 1;
-  string node_id = 2;
-  repeated Change changes = 3;
-}
-
-// Storage only. The checksum covers the exact encoded State bytes.
-message Snapshot {
-  bytes state = 1;
-  uint32 crc32 = 2;
-}
-
 // Each direction of a TCP exchange begins with its own header.
 message SyncHeader {
   string cluster_id = 1;
