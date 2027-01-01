@@ -108,11 +108,11 @@ The first tick with a peer requests a Merkle root. Until a check succeeds,
 the node retries after one to four active ticks, chosen at random. After a
 matching root or a successful TCP exchange, checks run every 30 active ticks.
 
-- On an **ordinary tick**, the acknowledgment carries no digest.
-- On a **scheduled tick**, the responder applies the probe's changes and
-  returns its current 32-byte root digest in the acknowledgment. The caller
-  applies the reply's changes before comparing roots. Matching roots complete
-  the check without a TCP connection. Different roots trigger TCP repair.
+- On an **ordinary tick**, neither datagram carries a digest or revision sum.
+- On a **scheduled tick**, each side sends its 32-byte SHA-256 Merkle root
+  and the sum of its membership revisions. The responder applies the probe's
+  changes before replying. The caller applies the reply's changes before
+  comparing roots. If the roots match, the check ends without TCP.
 - If no valid acknowledgment arrives, the caller retries once after 350 ms
   and waits another 350 ms before marking the peer unreachable. On a scheduled
   tick it then tries TCP. TCP success alone cannot mark the peer reachable.
@@ -135,6 +135,33 @@ Remote reachability starts at `Unknown` and follows local UDP outcomes
 (`Reachable` or `Unreachable`). This hint may be a cycle old. It resets on
 restart and never changes ownership.
 
+### Which peer opens TCP?
+
+When roots differ, the peer with the larger revision sum usually opens TCP.
+For a single revision increase, this puts the newer record in the opening
+frame when XOR reconciliation succeeds. The other peer can save the record
+and acknowledge it in frame two, whichever peer scheduled the check.
+
+Each node adds revisions during startup and updates the sum by the difference
+between the new and previous revisions on each replacement. Tombstones count.
+Two unsigned 32-bit words keep the sum exact above 2⁵³. The sum only predicts
+direction. Equal sums can hide conflicting records, and both peers can have
+updates. Only matching full roots let peers skip repair.
+
+If the responder has the larger sum and a different root, it offers a
+single-use ticket in its reply. The caller sends one extra UDP datagram
+echoing the ticket and probe nonce only if the responder is still ahead
+after the caller merges the reply. This invitation carries no gossip. The
+responder checks the sender ID, source address and port, and opens TCP back
+to that endpoint. Tickets expire after one second. Each node keeps at most
+16 offers and runs at most 16 callbacks at once.
+
+The caller opens TCP directly on a tie, a larger local sum or a missing
+offer. It also dials directly if the reverse opening fails to arrive within
+350 ms or the reverse exchange fails in transit. Once a valid opening
+arrives, the usual TCP deadlines apply. A local save failure still aborts
+the tick without a retry.
+
 ## TCP synchronization
 
 Each node maintains a compressed Merkle tree keyed by member ID. Leaves hash
@@ -150,6 +177,8 @@ limit. The sender pauses when the socket's write buffer fills.
 
 1. Each peer captures an immutable view. Its first frame includes a header
    with the cluster ID, sender, recipient, root and ordered child summaries.
+   Both headers echo the invitation ticket on a reverse connection and
+   carry an empty ticket on a direct connection.
    Empty trees and single records carry an empty first level. The initiator
    can include speculative branches, XOR buckets and compact Merkle hints.
    Equal roots finish the exchange immediately without a save. For unequal
@@ -220,9 +249,11 @@ fall back to Merkle comparisons.
 In the [50,000-member test](test/Pipeline.purs), a revision change from 1
 to 2 uses 5,051 speculative bytes in the opening frame, including the hints.
 The responder sends a final header with `reconciled = true` and the winning
-root. The direction of the update determines when persistence is confirmed.
+root. The table shows both possible TCP roles. Scheduled UDP checks aim to
+put the newer record on the initiator. A fallback or a concurrent update
+can still put it on the responder.
 
-| Newer record | Exchange |
+| Newer record | TCP exchange |
 | --- | --- |
 | Initiator | The responder saves the recovered record before sending the matching root in frame two. |
 | Responder | Frame two carries the record. The initiator reproduces the winning root, saves the record and acknowledges in frame three. |
@@ -286,8 +317,8 @@ nodes share a database, key records by `(clusterId, localNodeId, change.id)`.
   any write fails. The library publishes and gossips changes only after
   `save` succeeds. A failed inbound write aborts the exchange.
 
-Startup builds the membership map, contact map, Merkle tree and XOR buckets
-in one pass without buffering a separate array of records.
+Startup builds the membership map, contact map, Merkle tree, revision sum
+and XOR buckets in one pass without buffering a separate array of records.
 
 Each `Cluster.Change` contains `id`, `host`, `port`, `revision` and `removed`.
 Persist a removal as a record with `removed = true`, an empty host and port

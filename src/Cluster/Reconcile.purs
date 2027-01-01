@@ -7,6 +7,7 @@ import Prelude
 import Cluster.Membership (Change, Membership, Update, insertUnique, normalizeChange)
 import Cluster.Merkle (Summary, Tree)
 import Cluster.Merkle as Merkle
+import Cluster.RevisionSum as RevisionSum
 import Cluster.Wire as Wire
 import Control.Alternative (guard)
 import Data.Array as Array
@@ -22,11 +23,12 @@ import Data.Traversable (traverse)
 import Proto.Uint8Array (Uint8Array)
 import Proto.Uint8Array as Bytes
 
--- One immutable view of the table and both indexes. A change replaces at
+-- One immutable view of the table and its indexes. A change replaces at
 -- most two buckets. The Merkle tree remains authoritative if an encoding
 -- cannot fit the fixed width.
 type Bucket = Array Int
-type Index = { table :: Membership, tree :: Tree, buckets :: Maybe (Array Bucket) }
+type Index =
+  { table :: Membership, tree :: Tree, buckets :: Maybe (Array Bucket), sum :: RevisionSum.Sum }
 
 blank :: Bucket
 blank = Array.replicate Wire.bucketWidth 0
@@ -35,6 +37,7 @@ empty :: Index
 empty =
   { table: Map.empty, tree: Merkle.empty
   , buckets: Just (Array.replicate Wire.bucketCount blank)
+  , sum: RevisionSum.zero
   }
 
 -- Reduce the unsigned revision before converting it to a signed Int.
@@ -68,23 +71,25 @@ restore raw old = do
   let index =
         { table, tree: Merkle.insert entry old.tree
         , buckets: old.buckets >>= changeBucket entry
+        , sum: RevisionSum.add entry.revision old.sum
         }
   pure { entry, index }
 
 -- Updates from membership contain at most one winning change per ID.
 update :: Update -> Index -> Index
-update { table, changes } old =
-  { table
-  , tree: foldl (flip Merkle.insert) old.tree changes
-  , buckets: foldl replace old.buckets changes
-  }
+update { table, changes } old = foldl replace (old { table = table }) changes
   where
-  replace pending row = do
-    buckets <- pending
-    without <- case Map.lookup row.id old.table of
-      Nothing -> Just buckets
-      Just prior -> changeBucket prior buckets
-    changeBucket row without
+  replace index row =
+    let prior = Map.lookup row.id old.table
+        delta = row.revision - maybe 0.0 _.revision prior
+        without = case prior of
+          Nothing -> index.buckets
+          Just previous -> index.buckets >>= changeBucket previous
+    in index
+         { tree = Merkle.insert row index.tree
+         , buckets = without >>= changeBucket row
+         , sum = RevisionSum.add delta index.sum
+         }
 
 insert :: Change -> Index -> Index
 insert row index = update { table: Map.insert row.id row index.table, changes: [ row ] } index

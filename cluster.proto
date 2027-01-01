@@ -26,6 +26,8 @@ message SyncHeader {
   Summary root = 4;
   // Always present. Leaf and empty roots carry an empty branch.
   Branch first_level = 5;
+  // Both headers echo the reverse invitation. Empty on a direct exchange.
+  string ticket = 6;
 }
 
 message Branch {
@@ -75,7 +77,28 @@ message SyncFrame {
   bool reconciled = 8;
 }
 
-// A UDP probe or its reply. Both can carry pending changes.
+// Both words must be present. The sum only guides connection direction.
+message RevisionSum {
+  uint32 high = 1;
+  uint32 low = 2;
+}
+
+message Root {
+  bytes digest = 1;
+  RevisionSum sum = 2;
+}
+
+message RootReply {
+  // Both digest and sum reflect the probe's merged changes.
+  bytes digest = 1;
+  RevisionSum sum = 2;
+  // Empty unless the responder offers to initiate TCP.
+  string ticket = 3;
+}
+
+message Empty {}
+
+// Probes and replies may carry pending changes. Reverse carries none.
 message Heartbeat {
   string cluster_id = 1;
   string sender = 2;
@@ -83,9 +106,11 @@ message Heartbeat {
   string nonce = 4;
   repeated Change changes = 5;
   oneof kind {
-    // True only on a scheduled membership check.
-    bool request_root = 6;
-    // Empty for ordinary probes, otherwise the 32-byte root after merging.
-    bytes ack = 7;
+    Root check = 6;
+    RootReply checked = 7;
+    Empty probe = 8;
+    Empty ack = 9;
+    // Echo the responder's ticket with the original probe nonce.
+    string reverse = 10;
   }
 }

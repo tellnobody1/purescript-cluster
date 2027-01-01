@@ -1,4 +1,4 @@
-module Cluster.Sync (Identity, Session, Channel, maxPayload, exchange) where
+module Cluster.Sync (Identity, Session, Channel, Apply, Incoming, maxPayload, initiate, accept) where
 
 import Prelude
 
@@ -12,7 +12,7 @@ import Cluster.Merkle as Merkle
 import Cluster.Reconcile as Reconcile
 import Cluster.Wire as Wire
 import Data.Array as Array
-import Data.Foldable (all, any, foldl, for_)
+import Data.Foldable (any, foldl, for_)
 import Data.List (List(..))
 import Data.List as List
 import Data.Map as Map
@@ -398,65 +398,80 @@ acceptRepair channel apply index root frame = do
       encode Wire.syncFrameCodec ack >>= channel.send
     _ -> invalid
 
-exchange :: Channel -> Session -> Maybe String -> (Membership -> Effect Unit) -> Aff Unit
-exchange channel { local, current } expected apply = do
-  let advertise tree recipient firstLevel = notNull
-        { clusterId: local.clusterId, sender: local.nodeId, recipient
-        , root: Merkle.summary tree, firstLevel
-        }
-      receive = do
-        frame <- readFrame channel
-        case toMaybe frame.header of
-          Just header@{ clusterId, sender, recipient }
-            | clusterId == local.clusterId && recipient == local.nodeId && validId sender
-            , sender /= recipient && all (_ == sender) expected -> pure { header, frame }
-          _ -> throwError (error "Invalid cluster sync header")
-      start here there ours theirs = { next: prepare (plan { here, there, ours, theirs }), pending: false }
-      respond sender tree changes = encode Wire.syncFrameCodec (ack
-        { header = advertise tree sender (Expansion.branch tree), changes = changes, reconciled = true })
+type Apply = Membership -> Effect Unit
+type Incoming = { sender :: String, ticket :: String, run :: Apply -> Aff Unit }
+
+advertise :: Identity -> String -> Tree -> String -> Wire.Branch -> Nullable Wire.SyncHeader
+advertise local ticket tree recipient firstLevel = notNull
+  { clusterId: local.clusterId, sender: local.nodeId, recipient
+  , root: Merkle.summary tree, firstLevel, ticket
+  }
+
+receiveHeader :: Channel -> Identity -> Aff { header :: Wire.SyncHeader, frame :: Wire.SyncFrame }
+receiveHeader channel local = do
+  frame <- readFrame channel
+  case toMaybe frame.header of
+    Just header@{ clusterId, sender, recipient }
+      | clusterId == local.clusterId && recipient == local.nodeId && validId sender
+      , sender /= recipient -> pure { header, frame }
+    _ -> throwError (error "Invalid cluster sync header")
+
+begin :: Tree -> Summary -> Known -> Known -> Progress
+begin here there ours theirs = { next: prepare (plan { here, there, ours, theirs }), pending: false }
+
+initiate :: Channel -> Session -> String -> String -> Apply -> Aff Unit
+initiate channel { local, current } peer ticket apply = do
+  index@{ tree } <- liftEffect current
+  let { value: first, accum: room } = Expansion.offer Wire.speculativeBudget tree
+  -- Even the widest first level plus 8 KiB fits in a header.
+  { known, speculative, frontier, remaining } <- Expansion.expand room 0 [ tree ] [ first ]
+  let buckets = if Array.null frontier then Wire.emptyFrame.buckets else Reconcile.offer remaining index
+      hints = Hints.encode (remaining - Wire.vectorSize (Bytes.length buckets)) frontier
+  channel.checkEnd
+  encode Wire.syncFrameCodec (Wire.emptyFrame
+    { header = advertise local ticket tree peer first, expansion = { branches: [], speculative }
+    , hints = hints, buckets = buckets
+    }) >>= channel.send
+  { header, frame } <- receiveHeader channel local
+  unless (header.sender == peer && header.ticket == ticket) (throwError (error "Unexpected sync peer or ticket"))
+  when (Bytes.length frame.hints /= 0 || (frame.target /= 0 && Bytes.length hints == 0)
+    || Bytes.length frame.buckets /= 0 || (frame.reconciled && Bytes.length buckets == 0))
+    (throwError (error "Unexpected Merkle routing in reply"))
+  unless (Array.null header.firstLevel.leaves) (throwError (error "Unexpected inline reply header"))
+  reply <- Expansion.verify 0 [ header.root ] [ header.firstLevel ] []
+  if frame.reconciled then acceptRepair channel apply index header.root frame
+  else do
+    let initial = begin tree header.root known reply.known
+    acceptFrame channel apply initial frame >>= walk channel apply true
+
+-- Route the opening to the right tick before any persistence can occur.
+-- The ordinary and invited paths use the same verifier and acknowledgments.
+accept :: Channel -> Session -> Aff Incoming
+accept channel { local, current } = do
+  { header, frame } <- receiveHeader channel local
+  let reply tree = advertise local header.ticket tree header.sender
+      respond tree changes = encode Wire.syncFrameCodec (ack
+        { header = reply tree (Expansion.branch tree), changes = changes, reconciled = true })
         >>= channel.send
-  case expected of
-    Just peer -> do
-      index@{ tree } <- liftEffect current
-      let { value: first, accum: room } = Expansion.offer Wire.speculativeBudget tree
-      -- Even the widest first level plus 8 KiB fits in a header.
-      { known, speculative, frontier, remaining } <- Expansion.expand room 0 [ tree ] [ first ]
-      let buckets = if Array.null frontier then Wire.emptyFrame.buckets else Reconcile.offer remaining index
-          hints = Hints.encode (remaining - Wire.vectorSize (Bytes.length buckets)) frontier
-      channel.checkEnd
-      encode Wire.syncFrameCodec (Wire.emptyFrame
-        { header = advertise tree peer first, expansion = { branches: [], speculative }
-        , hints = hints, buckets = buckets
-        }) >>= channel.send
-      { header, frame } <- receive
-      when (Bytes.length frame.hints /= 0 || (frame.target /= 0 && Bytes.length hints == 0)
-        || Bytes.length frame.buckets /= 0 || (frame.reconciled && Bytes.length buckets == 0))
-        (throwError (error "Unexpected Merkle routing in reply"))
-      unless (Array.null header.firstLevel.leaves) (throwError (error "Unexpected inline reply header"))
-      reply <- Expansion.verify 0 [ header.root ] [ header.firstLevel ] []
-      if frame.reconciled then acceptRepair channel apply index header.root frame
-      else do
-        let initial = start tree header.root known reply.known
-        acceptFrame channel apply initial frame >>= walk channel apply true
-    Nothing -> do
-      { header, frame } <- receive
-      unless (Array.null frame.expansion.branches && Array.null frame.changes && not frame.finished
-        && frame.target == 0 && not frame.reconciled)
-        (throwError (error "Unexpected initial sync contents"))
-      opening <- Expansion.verify 0 [ header.root ] [ header.firstLevel ] frame.expansion.speculative
-      hints <- maybe (throwError (error "Invalid Merkle hints")) pure (Hints.decode frame.hints opening.frontier)
-      index@{ tree } <- liftEffect current
-      case Reconcile.recover index header.root frame.buckets of
-        Just (Reconcile.Receive row winner) -> do
-          channel.checkEnd
-          liftEffect (apply (Map.singleton row.id row))
-          respond header.sender winner []
-        Just (Reconcile.Send row) -> do
-          channel.checkEnd
-          respond header.sender tree [ row ]
-          awaitAck channel
-        Nothing -> do
-          let first = Expansion.branch tree
-              ours = { branches: Map.singleton (Merkle.summary tree).prefix first.children, leaves: Map.empty }
-              initial = start tree header.root ours opening.known
-          sendFrame channel apply (advertise tree header.sender first) hints initial >>= walk channel apply false
+  unless (Array.null frame.expansion.branches && Array.null frame.changes && not frame.finished
+    && frame.target == 0 && not frame.reconciled)
+    (throwError (error "Unexpected initial sync contents"))
+  opening <- Expansion.verify 0 [ header.root ] [ header.firstLevel ] frame.expansion.speculative
+  hints <- maybe (throwError (error "Invalid Merkle hints")) pure (Hints.decode frame.hints opening.frontier)
+  let run apply = do
+        index@{ tree } <- liftEffect current
+        case Reconcile.recover index header.root frame.buckets of
+          Just (Reconcile.Receive row winner) -> do
+            channel.checkEnd
+            liftEffect (apply (Map.singleton row.id row))
+            respond winner []
+          Just (Reconcile.Send row) -> do
+            channel.checkEnd
+            respond tree [ row ]
+            awaitAck channel
+          Nothing -> do
+            let first = Expansion.branch tree
+                ours = { branches: Map.singleton (Merkle.summary tree).prefix first.children, leaves: Map.empty }
+                initial = begin tree header.root ours opening.known
+            sendFrame channel apply (reply tree first) hints initial >>= walk channel apply false
+  pure { sender: header.sender, ticket: header.ticket, run }

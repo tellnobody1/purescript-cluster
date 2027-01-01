@@ -332,12 +332,13 @@ udpOnly = withPeer (config "a" []) \a -> do
         packets <- Ref.modify (flip Array.snoc msg) seen
         let n = Array.length packets
             bad = { id: "stale", host, port, revision: 1.0, removed: false }
-            digest = case msg.kind of
-              Wire.Probe true -> (Merkle.summary Merkle.empty).digest
-              _ -> Bytes.fromArray []
+            kind = case msg.kind of
+              Wire.Check _ -> Wire.Checked
+                { digest: (Merkle.summary Merkle.empty).digest, sum: Reconcile.empty.sum, ticket: "" }
+              _ -> Wire.Ack
             reply nonce changes = do
               raw <- encode Wire.heartbeatCodec
-                (msg { sender = "b", recipient = "a", kind = Wire.Ack digest, nonce = nonce, changes = changes })
+                (msg { sender = "b", recipient = "a", kind = kind, nonce = nonce, changes = changes })
               void (send socket raw port addr)
         when (n == 1) $ reply "00000000-0000-4000-8000-000000000099" [ bad ]
         when (n == 4) do

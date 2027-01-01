@@ -9,7 +9,10 @@ export const boundPort = server => () => server.address().port
 export const stop = server => () => { server.close() }
 
 export const newSocket = () => new Socket()
-export const connect = socket => host => port => ready => () => { socket.connect(port, host, ready) }
+export const remoteHost = socket => () => socket.remoteAddress
+export const connect = socket => host => port => localAddress => ready => () => {
+  socket.connect({ host, port, localAddress: localAddress ?? undefined }, ready)
+}
 export const onError = socket => handler => () => { socket.on("error", handler) }
 export const onClose = socket => handler => () => { socket.once("close", handler) }
 export const onReadable = socket => handler => () => { socket.on("readable", handler) }

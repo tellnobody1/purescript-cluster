@@ -32,12 +32,14 @@ verify = do
   let change n = { id: "node-" <> show n, host: "127.0.0.1", port: 7946, revision: 1.0, removed: false }
       added = change 1
       removed = added { revision = 2.0, host = "", port = 0, removed = true }
-      rootAck = Ack (Bytes.fromArray (Array.replicate 32 123))
-  first <- send (Probe false) (enqueue [ added ] empty)
-  a <- send (Probe true) (enqueue [ removed ] first.remaining)
-  b <- send (Ack (Bytes.fromArray [])) a.remaining
+      digest = Bytes.fromArray (Array.replicate 32 123)
+      sum = { high: 2097152.0, low: 4294967295.0 }
+      rootAck = Checked { digest, sum, ticket: "00000000-0000-4000-8000-000000000002" }
+  first <- send Probe (enqueue [ added ] empty)
+  a <- send (Check { digest, sum }) (enqueue [ removed ] first.remaining)
+  b <- send Ack a.remaining
   c <- send rootAck b.remaining
-  done <- send (Probe false) c.remaining
+  done <- send Probe c.remaining
   unless (first.changes == [ added ] && a.changes == [ removed ] && b.changes == a.changes
     && c.changes == a.changes && Array.null done.changes) $ throw "Stale or unbounded retransmission"
 

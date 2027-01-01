@@ -1,5 +1,5 @@
 module Cluster.Wire
-  ( SyncFrame, SyncHeader, Branch, SyncBranches, Heartbeat, Kind(..)
+  ( SyncFrame, SyncHeader, Branch, SyncBranches, Heartbeat, Kind(..), Root, RootReply
   , emptyFrame, syncFrameCodec, branchCodec, branchGroupCodec, speculativeBudget, speculativeSize
   , vectorSize, targetSize, heartbeatCodec, changeCodec, bucketCount, bucketWidth, bucketSize
   ) where
@@ -8,6 +8,7 @@ import Prelude
 
 import Cluster.Membership (Change)
 import Cluster.Merkle (Summary)
+import Cluster.RevisionSum (Sum)
 import Data.Array as Array
 import Data.Either (Either(..), note)
 import Data.Foldable (all)
@@ -23,7 +24,7 @@ type Branch = { children :: Array Summary, leaves :: Array Change }
 type SyncBranches = { branches :: Array Branch, speculative :: Array Branch }
 type SyncHeader =
   { clusterId :: String, sender :: String, recipient :: String
-  , root :: Summary, firstLevel :: Branch
+  , root :: Summary, firstLevel :: Branch, ticket :: String
   }
 type SyncFrame =
   { header :: Nullable SyncHeader, expansion :: SyncBranches
@@ -40,7 +41,10 @@ emptyFrame =
   , buckets: Bytes.fromArray [], reconciled: false
   }
 
-data Kind = Probe Boolean | Ack Uint8Array
+type Root = { digest :: Uint8Array, sum :: Sum }
+type RootReply = { digest :: Uint8Array, sum :: Sum, ticket :: String }
+
+data Kind = Probe | Ack | Check Root | Checked RootReply | Reverse String
 
 derive instance Eq Kind
 
@@ -67,19 +71,20 @@ summaryCodec = message $
     <*> field "revision" _.revision (required 4 uint32)
     <*> field "removed" _.removed (required 5 boolean)
 
--- A normal singular Protobuf field accepts the last value. Require just
--- one occurrence for the speculative budget and completion marker.
+-- A normal singular Protobuf field accepts the last value. Control
+-- fields must appear exactly once.
 exactlyOnce :: forall a r. Int -> Encoder a r -> Field a
 exactlyOnce tag codec = choice [ alternative "" tag codec identity notNull ]
 
 syncHeaderCodec :: Message SyncHeader
 syncHeaderCodec = message $
-  (\clusterId sender recipient root firstLevel -> { clusterId, sender, recipient, root, firstLevel })
+  (\clusterId sender recipient root firstLevel ticket -> { clusterId, sender, recipient, root, firstLevel, ticket })
     <$> field "cluster_id" _.clusterId (required 1 string)
     <*> field "sender" _.sender (required 2 string)
     <*> field "recipient" _.recipient (required 3 string)
     <*> field "root" _.root (required 4 summaryCodec)
     <*> field "first_level" _.firstLevel (required 5 branchCodec)
+    <*> field "ticket" _.ticket (exactlyOnce 6 string)
 
 branchCodec :: Message Branch
 branchCodec = message $
@@ -178,6 +183,28 @@ syncFrameCodec = frameCodec { decode = checked }
         canonical <- toMaybe (frameCodec.encode frame)
         if canonical == bytes then Just frame else Nothing
 
+emptyCodec :: Message {}
+emptyCodec = message (pure {})
+
+sumCodec :: Message Sum
+sumCodec = message $
+  (\high low -> { high, low })
+    <$> field "high" _.high (exactlyOnce 1 uint32)
+    <*> field "low" _.low (exactlyOnce 2 uint32)
+
+rootCodec :: Message Root
+rootCodec = message $
+  (\digest sum -> { digest, sum })
+    <$> field "digest" _.digest (exactlyOnce 1 byteString)
+    <*> field "sum" _.sum (exactlyOnce 2 sumCodec)
+
+rootReplyCodec :: Message RootReply
+rootReplyCodec = message $
+  (\digest sum ticket -> { digest, sum, ticket })
+    <$> field "digest" _.digest (exactlyOnce 1 byteString)
+    <*> field "sum" _.sum (exactlyOnce 2 sumCodec)
+    <*> field "ticket" _.ticket (exactlyOnce 3 string)
+
 heartbeatCodec :: Message Heartbeat
 heartbeatCodec = message $
   (\clusterId sender recipient nonce changes kind -> { clusterId, sender, recipient, nonce, changes, kind })
@@ -187,11 +214,20 @@ heartbeatCodec = message $
     <*> field "nonce" _.nonce (required 4 string)
     <*> field "changes" _.changes (repeated 5 changeCodec)
     <*> field "kind" _.kind (choice
-      [ alternative "request_root" 6 boolean Probe requestRoot
-      , alternative "ack" 7 byteString Ack digest
+      [ alternative "check" 6 rootCodec Check check
+      , alternative "checked" 7 rootReplyCodec Checked checked
+      , alternative "probe" 8 emptyCodec (const Probe) probe
+      , alternative "ack" 9 emptyCodec (const Ack) ack
+      , alternative "reverse" 10 string Reverse reverse
       ])
   where
-  requestRoot (Probe requested) = notNull requested
-  requestRoot _ = null
-  digest (Ack bytes) = notNull bytes
-  digest _ = null
+  probe Probe = notNull {}
+  probe _ = null
+  ack Ack = notNull {}
+  ack _ = null
+  check (Check root) = notNull root
+  check _ = null
+  checked (Checked reply) = notNull reply
+  checked _ = null
+  reverse (Reverse ticket) = notNull ticket
+  reverse _ = null

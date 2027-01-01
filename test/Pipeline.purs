@@ -58,6 +58,13 @@ build = foldl (flip Merkle.insert) Merkle.empty
 
 type Side = { view :: Reconcile.Index, expected :: Array Change }
 
+exchangeOn :: Sync.Channel -> Sync.Session -> Maybe String -> Sync.Apply -> Aff Unit
+exchangeOn channel session (Just peer) apply = Sync.initiate channel session peer "" apply
+exchangeOn channel session Nothing apply = do
+  incoming <- Sync.accept channel session
+  check (incoming.ticket == "") "Unexpected reverse exchange"
+  incoming.run apply
+
 data Scenario = Normal | DropAck | FailSave | StaleHints Uint8Array | StaleBuckets Uint8Array
 
 packet :: Array Observation -> Int -> Aff Wire.SyncFrame
@@ -96,7 +103,7 @@ exchangePeers client server scenario = do
             accept rows = case scenario of
               FailSave -> throw unavailable
               _ -> Ref.modify_ (_ <> Array.fromFoldable rows) applied
-        Sync.exchange { send, receive, checkEnd: pure unit } session remote accept
+        exchangeOn { send, receive, checkEnd: pure unit } session remote accept
         verifySaves
       both = parSequence_
         [ peer "a" (Just "b") responses requests client
@@ -128,7 +135,7 @@ replyHeader tree = inlineHeader tree (branch tree)
 
 inlineHeader :: Merkle.Tree -> Wire.Branch -> Wire.SyncFrame
 inlineHeader tree firstLevel = Wire.emptyFrame
-  { header = notNull { clusterId: "test", sender: "b", recipient: "a", root: Merkle.summary tree, firstLevel } }
+  { header = notNull { clusterId: "test", sender: "b", recipient: "a", root: Merkle.summary tree, firstLevel, ticket: "" } }
 
 -- Reject invalid headers before replying or applying any record.
 rejectHeader :: Merkle.Tree -> Merkle.Tree -> Maybe String -> Wire.SyncBranches -> Aff Unit
@@ -143,7 +150,7 @@ rejectFrame local target frame = do
   let sent = Ref.modify_ (_ + 1) writes
       session = { local: { clusterId: "test", nodeId: "a" }, current: pure local }
       channel = { send: const (liftEffect sent), receive: pure bytes, checkEnd: pure unit }
-  result <- attempt (Sync.exchange channel session target (const sent))
+  result <- attempt (exchangeOn channel session target (const sent))
   count <- liftEffect (Ref.read writes)
   let initial = if target == Nothing then 0 else 1
   check (isLeft result && count == initial) "Accepted invalid Merkle expansion in the header"
@@ -167,7 +174,7 @@ acknowledgments change = do
               maybe (throwError (error "Disconnected")) (encode Wire.syncFrameCodec)
                 (Array.index replies (index - 1))
             failSave _ = Ref.write true attempted *> throw "Storage unavailable"
-        result <- attempt (Sync.exchange { send, receive, checkEnd: pure unit } session target failSave)
+        result <- attempt (exchangeOn { send, receive, checkEnd: pure unit } session target failSave)
         actual <- liftEffect (Ref.read sent)
         tried <- liftEffect (Ref.read attempted)
         check (isLeft result && actual == expected && tried == shouldSave) "Invalid persistence acknowledgment"

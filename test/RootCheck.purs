@@ -30,13 +30,13 @@ responder = withPeer (config "b" []) \b -> do
       index = Reconcile.insert change Reconcile.empty
       session = { local: { clusterId: "test", nodeId: "a" }, current: pure index }
   queue <- liftEffect (Ref.new (Gossip.enqueue [ change ] Gossip.empty))
-  bracket (Udp.listen host 0 session queue (const (pure unit))) (liftEffect <<< Udp.close) \udp -> do
+  bracket (Udp.listen host 0 session queue (const (pure unit)) Nothing) (liftEffect <<< Udp.close) \udp -> do
     scheduled <- Udp.probe udp b.node true
-    check (map _.digest scheduled.reply == Just (Merkle.summary index.tree).digest)
-      "Responder advertised its root before merging probe changes"
+    check ((scheduled.reply >>= _.root) == Just
+      { digest: (Merkle.summary index.tree).digest, sum: index.sum, ticket: "" })
+      "Responder advertised its root or revision sum before merging probe changes"
     ordinary <- Udp.probe udp b.node false
-    check (map _.digest ordinary.reply == Just (Bytes.fromArray []))
-      "Ordinary heartbeat unexpectedly returned a root"
+    check (map _.root ordinary.reply == Just Nothing) "Ordinary heartbeat unexpectedly returned a root"
 
 -- Count TCP handshakes even when the trees would match and transfer no
 -- records. Two seeds exercise the independent rotation at a 30-tick interval.
@@ -47,7 +47,7 @@ schedule = do
       initial = Reconcile.insert first Reconcile.empty
       complete = Reconcile.insert missing initial
       digest view = (Merkle.summary view.tree).digest
-      plain = Bytes.fromArray []
+      probe view = Wire.Check { digest: digest view, sum: view.sum }
   probes <- liftEffect (Ref.new [])
   handshakes <- liftEffect (Ref.new [])
   index <- liftEffect (Ref.new initial)
@@ -56,22 +56,25 @@ schedule = do
             session = { local: { clusterId: "test", nodeId }, current }
             receive socket bytes port addr = for_ (toMaybe (Wire.heartbeatCodec.decode bytes)) \msg -> do
               seen <- Ref.modify (flip Array.snoc { nodeId, kind: msg.kind }) probes
-              root <- digest <$> Ref.read index
+              view <- Ref.read index
               let tick = Array.length seen
-                  reply nonce hash changes = do
+                  checked hash = Wire.Checked { digest: hash, sum: view.sum, ticket: "" }
+                  reply nonce kind changes = do
                     raw <- encode Wire.heartbeatCodec
-                      { clusterId: "test", sender: nodeId, recipient: "a", nonce, kind: Wire.Ack hash, changes }
+                      { clusterId: "test", sender: nodeId, recipient: "a", nonce, kind, changes }
                     void (send socket raw port addr)
                   stale = [ removed "stale" ]
               -- A plain probe cannot accept a digest, and a root check
               -- cannot accept a stale nonce, missing or truncated digest.
-              when (tick == 2) (reply msg.nonce root stale)
+              when (tick == 2) (reply msg.nonce (checked (digest view)) stale)
               when (tick == 31) do
-                reply "00000000-0000-4000-8000-000000000099" (digest initial) []
-                reply msg.nonce plain stale
-                reply msg.nonce (Bytes.slice root 0 31) stale
-              let hash = if msg.kind == Wire.Probe true then root else plain
-              reply msg.nonce hash (if tick == 1 then [ first ] else [])
+                reply "00000000-0000-4000-8000-000000000099" (checked (digest initial)) []
+                reply msg.nonce Wire.Ack stale
+                reply msg.nonce (checked (Bytes.slice (digest view) 0 31)) stale
+              let answer = case msg.kind of
+                    Wire.Check _ -> checked (digest view)
+                    _ -> Wire.Ack
+              reply msg.nonce answer (if tick == 1 then [ first ] else [])
         bracket (Tcp.listen host 0 session (const (pure unit))) (liftEffect <<< Tcp.close) \tcp -> do
           port <- liftEffect (Tcp.port tcp)
           let start = bindUdp { hostname: host, port, socket: { "data": mkEffectFn4 receive } }
@@ -88,8 +91,12 @@ schedule = do
       liftEffect (Ref.write complete index)
       for_ (Array.range 31 61) (const tick)
       seen <- liftEffect (Ref.read probes)
-      let scheduled = Array.filter (\p -> p.kind == Wire.Probe true) seen
-      check (map _.kind seen == map (\n -> Wire.Probe (mod n 30 == 1)) (Array.range 1 61)
+      let scheduled = Array.filter (\p -> p.kind /= Wire.Probe) seen
+          expected 1 = probe Reconcile.empty
+          expected 31 = probe initial
+          expected 61 = probe complete
+          expected _ = Wire.Probe
+      check (map _.kind seen == map expected (Array.range 1 61)
         && map _.nodeId scheduled == [ "b", "c", "b" ]) "Incorrect UDP root check schedule"
       check (map _.nodeId (Array.slice 29 33 seen) == [ "c", "c", "b", "c" ])
         "A scheduled check skipped the next ordinary peer"
