@@ -31,11 +31,11 @@ responder = withPeer (config "b" []) \b -> do
       session = { local: { clusterId: "test", nodeId: "a" }, current: pure index }
   queue <- liftEffect (Ref.new (Gossip.enqueue [ change ] Gossip.empty))
   bracket (Udp.listen host 0 session queue (const (pure unit)) Nothing) (liftEffect <<< Udp.close) \udp -> do
-    scheduled <- Udp.probe udp b.node true
+    scheduled <- Udp.probe udp b.node true "00000000-0000-4000-8000-000000000001"
     check ((scheduled.reply >>= _.root) == Just
-      { digest: (Merkle.summary index.tree).digest, sum: index.sum, ticket: "" })
+      { digest: (Merkle.summary index.tree).digest, sum: index.sum, reverse: false })
       "Responder advertised its root or revision sum before merging probe changes"
-    ordinary <- Udp.probe udp b.node false
+    ordinary <- Udp.probe udp b.node false "00000000-0000-4000-8000-000000000002"
     check (map _.root ordinary.reply == Just Nothing) "Ordinary heartbeat unexpectedly returned a root"
 
 -- Count TCP handshakes even when the trees would match and transfer no
@@ -58,7 +58,7 @@ schedule = do
               seen <- Ref.modify (flip Array.snoc { nodeId, kind: msg.kind }) probes
               view <- Ref.read index
               let tick = Array.length seen
-                  checked hash = Wire.Checked { digest: hash, sum: view.sum, ticket: "" }
+                  checked hash = Wire.Checked { digest: hash, sum: view.sum, reverse: false }
                   reply nonce kind changes = do
                     raw <- encode Wire.heartbeatCodec
                       { clusterId: "test", sender: nodeId, recipient: "a", nonce, kind, changes }

@@ -62,7 +62,7 @@ exchangeOn :: Sync.Channel -> Sync.Session -> Maybe String -> Sync.Apply -> Aff 
 exchangeOn channel session (Just peer) apply = Sync.initiate channel session peer "" apply
 exchangeOn channel session Nothing apply = do
   incoming <- Sync.accept channel session
-  check (incoming.ticket == "") "Unexpected reverse exchange"
+  check (incoming.nonce == "") "Unexpected reverse exchange"
   incoming.run apply
 
 data Scenario = Normal | DropAck | FailSave | StaleHints Uint8Array | StaleBuckets Uint8Array
@@ -135,7 +135,7 @@ replyHeader tree = inlineHeader tree (branch tree)
 
 inlineHeader :: Merkle.Tree -> Wire.Branch -> Wire.SyncFrame
 inlineHeader tree firstLevel = Wire.emptyFrame
-  { header = notNull { clusterId: "test", sender: "b", recipient: "a", root: Merkle.summary tree, firstLevel, ticket: "" } }
+  { header = notNull { clusterId: "test", sender: "b", recipient: "a", root: Merkle.summary tree, firstLevel, nonce: "" } }
 
 -- Reject invalid headers before replying or applying any record.
 rejectHeader :: Merkle.Tree -> Merkle.Tree -> Maybe String -> Wire.SyncBranches -> Aff Unit

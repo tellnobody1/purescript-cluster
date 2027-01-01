@@ -24,7 +24,7 @@ type Branch = { children :: Array Summary, leaves :: Array Change }
 type SyncBranches = { branches :: Array Branch, speculative :: Array Branch }
 type SyncHeader =
   { clusterId :: String, sender :: String, recipient :: String
-  , root :: Summary, firstLevel :: Branch, ticket :: String
+  , root :: Summary, firstLevel :: Branch, nonce :: String
   }
 type SyncFrame =
   { header :: Nullable SyncHeader, expansion :: SyncBranches
@@ -42,9 +42,9 @@ emptyFrame =
   }
 
 type Root = { digest :: Uint8Array, sum :: Sum }
-type RootReply = { digest :: Uint8Array, sum :: Sum, ticket :: String }
+type RootReply = { digest :: Uint8Array, sum :: Sum, reverse :: Boolean }
 
-data Kind = Probe | Ack | Check Root | Checked RootReply | Reverse String
+data Kind = Probe | Ack | Check Root | Checked RootReply
 
 derive instance Eq Kind
 
@@ -78,13 +78,13 @@ exactlyOnce tag codec = choice [ alternative "" tag codec identity notNull ]
 
 syncHeaderCodec :: Message SyncHeader
 syncHeaderCodec = message $
-  (\clusterId sender recipient root firstLevel ticket -> { clusterId, sender, recipient, root, firstLevel, ticket })
+  (\clusterId sender recipient root firstLevel nonce -> { clusterId, sender, recipient, root, firstLevel, nonce })
     <$> field "cluster_id" _.clusterId (required 1 string)
     <*> field "sender" _.sender (required 2 string)
     <*> field "recipient" _.recipient (required 3 string)
     <*> field "root" _.root (required 4 summaryCodec)
     <*> field "first_level" _.firstLevel (required 5 branchCodec)
-    <*> field "ticket" _.ticket (exactlyOnce 6 string)
+    <*> field "nonce" _.nonce (exactlyOnce 6 string)
 
 branchCodec :: Message Branch
 branchCodec = message $
@@ -200,10 +200,10 @@ rootCodec = message $
 
 rootReplyCodec :: Message RootReply
 rootReplyCodec = message $
-  (\digest sum ticket -> { digest, sum, ticket })
+  (\digest sum reverse -> { digest, sum, reverse })
     <$> field "digest" _.digest (exactlyOnce 1 byteString)
     <*> field "sum" _.sum (exactlyOnce 2 sumCodec)
-    <*> field "ticket" _.ticket (exactlyOnce 3 string)
+    <*> field "reverse" _.reverse (exactlyOnce 3 boolean)
 
 heartbeatCodec :: Message Heartbeat
 heartbeatCodec = message $
@@ -211,14 +211,13 @@ heartbeatCodec = message $
     <$> field "cluster_id" _.clusterId (required 1 string)
     <*> field "sender" _.sender (required 2 string)
     <*> field "recipient" _.recipient (required 3 string)
-    <*> field "nonce" _.nonce (required 4 string)
+    <*> field "nonce" _.nonce (exactlyOnce 4 string)
     <*> field "changes" _.changes (repeated 5 changeCodec)
     <*> field "kind" _.kind (choice
       [ alternative "check" 6 rootCodec Check check
       , alternative "checked" 7 rootReplyCodec Checked checked
       , alternative "probe" 8 emptyCodec (const Probe) probe
       , alternative "ack" 9 emptyCodec (const Ack) ack
-      , alternative "reverse" 10 string Reverse reverse
       ])
   where
   probe Probe = notNull {}
@@ -229,5 +228,3 @@ heartbeatCodec = message $
   check _ = null
   checked (Checked reply) = notNull reply
   checked _ = null
-  reverse (Reverse ticket) = notNull ticket
-  reverse _ = null

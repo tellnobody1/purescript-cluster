@@ -90,7 +90,7 @@ verify = do
       client = Merkle.insert c tree
       describe node =
         { clusterId: "test", sender: "client", recipient: "server"
-        , root: Merkle.summary node, firstLevel: level node, ticket: ""
+        , root: Merkle.summary node, firstLevel: level node, nonce: ""
         }
       request = describe client
       root = request.root

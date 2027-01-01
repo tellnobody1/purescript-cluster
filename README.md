@@ -87,7 +87,7 @@ run config = bracket (Cluster.open config) (liftEffect <<< Cluster.close) \clust
 2. Configure at least one path to a common seed. Seeds are contact addresses.
    Opening a node enrolls neither the node nor its seeds. Advertise reachable
    IPv4 or IPv6 literals and ports 1–65535, using a common address family.
-   If the TCP exchange fails, the node tries a different configured seed
+   If direct TCP repair fails, the node tries a different configured seed
    address for the same ID, provided the peer is still current. Local storage
    errors propagate to the caller of `gossip` and skip this retry.
 3. Explicitly join each member once, including the first node. For example,
@@ -112,7 +112,7 @@ matching root or a successful TCP exchange, checks run every 30 active ticks.
 - On a **scheduled tick**, each side sends its 32-byte SHA-256 Merkle root
   and the sum of its membership revisions. The responder applies the probe's
   changes before replying. The caller applies the reply's changes before
-  comparing roots. If the roots match, the check ends without TCP.
+  comparing roots. Matching roots complete the check without further repair.
 - If no valid acknowledgment arrives, the caller retries once after 350 ms
   and waits another 350 ms before marking the peer unreachable. On a scheduled
   tick it then tries TCP. TCP success alone cannot mark the peer reachable.
@@ -148,19 +148,33 @@ Two unsigned 32-bit words keep the sum exact above 2⁵³. The sum only predicts
 direction. Equal sums can hide conflicting records, and both peers can have
 updates. Only matching full roots let peers skip repair.
 
-If the responder has the larger sum and a different root, it offers a
-single-use ticket in its reply. The caller sends one extra UDP datagram
-echoing the ticket and probe nonce only if the responder is still ahead
-after the caller merges the reply. This invitation carries no gossip. The
-responder checks the sender ID, source address and port, and opens TCP back
-to that endpoint. Tickets expire after one second. Each node keeps at most
-16 offers and runs at most 16 callbacks at once.
+Each scheduled check's nonce doubles as an invitation to open TCP back to
+the caller. If the responder has a larger sum and a different root, it sets
+`reverse = true` in the UDP reply and starts TCP as soon as it queues that
+reply, provided all three conditions hold.
 
-The caller opens TCP directly on a tie, a larger local sum or a missing
-offer. It also dials directly if the reverse opening fails to arrive within
-350 ms or the reverse exchange fails in transit. Once a valid opening
-arrives, the usual TCP deadlines apply. A local save failure still aborts
-the tick without a retry.
+- The caller's ID, source address and port match a current membership or
+  seed contact.
+- The responder has no queued gossip. Otherwise it sends the changes in
+  the reply and lets the caller compare roots after merging them.
+- A callback slot is available. Each node allows one active callback per
+  peer and 16 in total. A repeated check with the same nonce can reuse an
+  active callback.
+
+The caller registers the nonce before sending the check. A TCP opening
+can arrive first. The caller holds one matching opening and waits for the
+UDP reply before applying any records. The reply must confirm the reverse
+direction, the roots must still differ and the responder must still be
+ahead. Without packet loss, either direction uses two UDP datagrams.
+
+If repair is still needed and the responder declines, the caller opens
+TCP directly. This can happen during bootstrap when the responder has
+no contact for the caller. A newer record on the responder can then take
+three TCP frames, including the final acknowledgment. The caller also
+dials directly if the reverse opening fails to arrive within 350 ms of
+the reply or the reverse exchange fails in transit.
+Once a valid opening arrives, the usual TCP deadlines apply. A local save
+failure aborts the tick without a retry.
 
 ## TCP synchronization
 
@@ -177,8 +191,8 @@ limit. The sender pauses when the socket's write buffer fills.
 
 1. Each peer captures an immutable view. Its first frame includes a header
    with the cluster ID, sender, recipient, root and ordered child summaries.
-   Both headers echo the invitation ticket on a reverse connection and
-   carry an empty ticket on a direct connection.
+   Both headers echo the scheduled check nonce on a reverse connection and
+   carry an empty nonce on a direct connection.
    Empty trees and single records carry an empty first level. The initiator
    can include speculative branches, XOR buckets and compact Merkle hints.
    Equal roots finish the exchange immediately without a save. For unequal
@@ -339,4 +353,6 @@ order. The protocol provides eventual convergence without a cluster-wide commit.
 Use Bun 1.5 and protoc 37 or newer. `make build` installs the pinned tools and
 compiles the library. `make test` checks the codecs against protoc and runs the
 normal and optimized PureScript builds on ephemeral loopback ports. See
-[the loopback tests](test/Loopback.purs) for recovery and shutdown examples.
+[the loopback tests](test/Loopback.purs) for recovery and shutdown examples
+and [the direction tests](test/Direction.purs) for reordered replies and
+reverse connection failures.

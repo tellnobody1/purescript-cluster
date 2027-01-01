@@ -26,8 +26,9 @@ message SyncHeader {
   Summary root = 4;
   // Always present. Leaf and empty roots carry an empty branch.
   Branch first_level = 5;
-  // Both headers echo the reverse invitation. Empty on a direct exchange.
-  string ticket = 6;
+  // Both headers echo the scheduled check nonce for reverse TCP.
+  // Direct exchanges carry an explicit empty string.
+  string nonce = 6;
 }
 
 message Branch {
@@ -92,13 +93,14 @@ message RootReply {
   // Both digest and sum reflect the probe's merged changes.
   bytes digest = 1;
   RevisionSum sum = 2;
-  // Empty unless the responder offers to initiate TCP.
-  string ticket = 3;
+  // Explicit even when false. True if the responder is opening TCP
+  // using the check nonce. A reverse reply carries no changes.
+  bool reverse = 3;
 }
 
 message Empty {}
 
-// Probes and replies may carry pending changes. Reverse carries none.
+// A scheduled check implicitly invites reverse TCP using its nonce.
 message Heartbeat {
   string cluster_id = 1;
   string sender = 2;
@@ -110,7 +112,5 @@ message Heartbeat {
     RootReply checked = 7;
     Empty probe = 8;
     Empty ack = 9;
-    // Echo the responder's ticket with the original probe nonce.
-    string reverse = 10;
   }
 }

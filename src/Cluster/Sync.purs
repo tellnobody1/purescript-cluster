@@ -399,12 +399,12 @@ acceptRepair channel apply index root frame = do
     _ -> invalid
 
 type Apply = Membership -> Effect Unit
-type Incoming = { sender :: String, ticket :: String, run :: Apply -> Aff Unit }
+type Incoming = { sender :: String, nonce :: String, run :: Apply -> Aff Unit }
 
 advertise :: Identity -> String -> Tree -> String -> Wire.Branch -> Nullable Wire.SyncHeader
-advertise local ticket tree recipient firstLevel = notNull
+advertise local nonce tree recipient firstLevel = notNull
   { clusterId: local.clusterId, sender: local.nodeId, recipient
-  , root: Merkle.summary tree, firstLevel, ticket
+  , root: Merkle.summary tree, firstLevel, nonce
   }
 
 receiveHeader :: Channel -> Identity -> Aff { header :: Wire.SyncHeader, frame :: Wire.SyncFrame }
@@ -420,7 +420,7 @@ begin :: Tree -> Summary -> Known -> Known -> Progress
 begin here there ours theirs = { next: prepare (plan { here, there, ours, theirs }), pending: false }
 
 initiate :: Channel -> Session -> String -> String -> Apply -> Aff Unit
-initiate channel { local, current } peer ticket apply = do
+initiate channel { local, current } peer nonce apply = do
   index@{ tree } <- liftEffect current
   let { value: first, accum: room } = Expansion.offer Wire.speculativeBudget tree
   -- Even the widest first level plus 8 KiB fits in a header.
@@ -429,11 +429,11 @@ initiate channel { local, current } peer ticket apply = do
       hints = Hints.encode (remaining - Wire.vectorSize (Bytes.length buckets)) frontier
   channel.checkEnd
   encode Wire.syncFrameCodec (Wire.emptyFrame
-    { header = advertise local ticket tree peer first, expansion = { branches: [], speculative }
+    { header = advertise local nonce tree peer first, expansion = { branches: [], speculative }
     , hints = hints, buckets = buckets
     }) >>= channel.send
   { header, frame } <- receiveHeader channel local
-  unless (header.sender == peer && header.ticket == ticket) (throwError (error "Unexpected sync peer or ticket"))
+  unless (header.sender == peer && header.nonce == nonce) (throwError (error "Unexpected sync peer or nonce"))
   when (Bytes.length frame.hints /= 0 || (frame.target /= 0 && Bytes.length hints == 0)
     || Bytes.length frame.buckets /= 0 || (frame.reconciled && Bytes.length buckets == 0))
     (throwError (error "Unexpected Merkle routing in reply"))
@@ -449,7 +449,7 @@ initiate channel { local, current } peer ticket apply = do
 accept :: Channel -> Session -> Aff Incoming
 accept channel { local, current } = do
   { header, frame } <- receiveHeader channel local
-  let reply tree = advertise local header.ticket tree header.sender
+  let reply tree = advertise local header.nonce tree header.sender
       respond tree changes = encode Wire.syncFrameCodec (ack
         { header = reply tree (Expansion.branch tree), changes = changes, reconciled = true })
         >>= channel.send
@@ -474,4 +474,4 @@ accept channel { local, current } = do
                 ours = { branches: Map.singleton (Merkle.summary tree).prefix first.children, leaves: Map.empty }
                 initial = begin tree header.root ours opening.known
             sendFrame channel apply (reply tree first) hints initial >>= walk channel apply false
-  pure { sender: header.sender, ticket: header.ticket, run }
+  pure { sender: header.sender, nonce: header.nonce, run }

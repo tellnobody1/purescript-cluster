@@ -1,17 +1,17 @@
-module Cluster.Udp (Listener, Callback, listen, close, probe, invite) where
+module Cluster.Udp (Listener, Callback, listen, close, newNonce, probe) where
 
 import Prelude
 
 import Cluster.Gossip as Gossip
-import Cluster.Membership (Change, Membership, Node, fromChanges, sameHost, validId)
+import Cluster.Membership (Membership, Node, fromChanges, sameHost, validId)
 import Cluster.Merkle as Merkle
 import Cluster.RevisionSum as RevisionSum
 import Cluster.Sync (Session)
 import Cluster.Wire (Heartbeat, Kind(..), RootReply, heartbeatCodec)
 import Control.Parallel (parOneOf)
 import Control.Promise (Promise, toAffE)
-import Data.Array as Array
 import Data.Foldable (for_)
+import Data.Map (Map)
 import Data.Map as Map
 import Data.Maybe (Maybe(..), isJust)
 import Data.Nullable (toMaybe)
@@ -35,16 +35,14 @@ foreign import bindUdp ::
   } -> Effect (Promise Socket)
 foreign import closeSocket :: Socket -> Effect Unit
 foreign import send :: Socket -> Uint8Array -> Int -> String -> Effect Boolean
-foreign import uuid :: Effect String
-foreign import now :: Effect Number
+foreign import newNonce :: Effect String
 
-type Reply = { changes :: Membership, root :: Maybe RootReply, nonce :: String }
-type Offer = { peer :: Node, expected :: Maybe Change, nonce :: String, ticket :: String, expires :: Number }
-type Callback = Node -> String -> Aff Unit
+type Reply = { changes :: Membership, root :: Maybe RootReply }
+type Callback = Node -> String -> Effect (Maybe (Aff Unit))
 type Pending = { peer :: Node, nonce :: String, requestRoot :: Boolean, reply :: Signal.AVar Reply }
 type Context =
   { session :: Session, pending :: Ref (Maybe Pending), queue :: Ref Gossip.Queue
-  , offers :: Ref (Array Offer), callback :: Maybe Callback, running :: Ref Int, closed :: Signal.AVar Unit
+  , callback :: Maybe Callback, running :: Ref (Map String String), closed :: Signal.AVar Unit
   }
 newtype Listener = Listener { socket :: Socket, context :: Context }
 
@@ -60,36 +58,27 @@ transmit ctx socket peer nonce kind = do
       when sent (Ref.write packet.remaining ctx.queue)
       pure sent
 
-validToken :: String -> Boolean
-validToken token = String.length token == 36 && validId token
+validNonce :: String -> Boolean
+validNonce nonce = String.length nonce == 36 && validId nonce
 
--- An offer authorizes a callback only to the UDP source that received
--- the ticket. Outstanding offers and concurrent callbacks are bounded.
-limit :: Int
-limit = 16
-
-offer :: Context -> Node -> Maybe Change -> String -> Effect String
-offer ctx peer expected nonce = do
-  ticket <- uuid
-  time <- now
-  let grant = { ticket, peer, expected, nonce, expires: time + 1000.0 }
-  Ref.modify_ (\xs -> Array.takeEnd limit (Array.snoc xs grant)) ctx.offers
-  pure ticket
-
-redeem :: Context -> Node -> String -> String -> Effect Unit
-redeem ctx peer nonce ticket = for_ ctx.callback \callback -> do
-  time <- now
-  let matches grant = grant.ticket == ticket && grant.peer == peer && grant.nonce == nonce && grant.expires > time
-  grants <- Ref.read ctx.offers
-  for_ (Array.find matches grants) \grant -> do
-    Ref.write (Array.filter (\g -> g.ticket /= ticket && g.expires > time) grants) ctx.offers
-    count <- Ref.read ctx.running
-    index <- ctx.session.current
-    when (count < limit && Map.lookup peer.id index.table == grant.expected) do
-      Ref.modify_ (_ + 1) ctx.running
-      -- A failed dial must also win the race against shutdown and free its slot.
-      runAff_ (\_ -> Ref.modify_ (_ - 1) ctx.running)
-        (parOneOf [ apathize (callback peer ticket), AVar.read ctx.closed ])
+-- Only dial after queueing the UDP reply. If that reply is lost, the
+-- repeated check can confirm the same connection without opening another.
+respond :: Context -> Node -> String -> (Boolean -> Effect Boolean) -> Effect Unit
+respond ctx peer nonce reply = do
+  running <- Ref.read ctx.running
+  pending <- Ref.read ctx.queue
+  task <- case ctx.callback of
+    Just prepare | Gossip.isEmpty pending -> prepare peer nonce
+    _ -> pure Nothing
+  case task, Map.lookup peer.id running of
+    Just start, Nothing | Map.size running < 16 -> do
+      sent <- reply true
+      when sent do
+        Ref.modify_ (Map.insert peer.id nonce) ctx.running
+        runAff_ (\_ -> Ref.modify_ (Map.delete peer.id) ctx.running)
+          (parOneOf [ apathize start, AVar.read ctx.closed ])
+    Just _, Just active -> void (reply (active == nonce))
+    _, _ -> void (reply false)
 
 -- Only accept the exact reply kind expected by the outstanding probe.
 -- Validate the whole datagram before merging even one gossip record.
@@ -103,7 +92,7 @@ receive ctx merge socket bytes port host = when (Bytes.length bytes <= Gossip.ma
           for_ pending \p ->
             when (msg.nonce == p.nonce && msg.sender == p.peer.id
               && p.requestRoot == isJust root && port == p.peer.port && sameHost host p.peer.host) $
-              void (Signal.tryPut { changes, root, nonce: msg.nonce } p.reply)
+              void (Signal.tryPut { changes, root } p.reply)
     for_ (fromChanges msg.changes) \incoming -> case msg.kind of
       Probe -> merge incoming *> void (reply Ack)
       Ack -> accept incoming Nothing
@@ -112,27 +101,25 @@ receive ctx merge socket bytes port host = when (Bytes.length bytes <= Gossip.ma
         index <- ctx.session.current
         let digest = (Merkle.summary index.tree).digest
             newer = RevisionSum.compare index.sum remote.sum == GT
-        ticket <- if isJust ctx.callback && newer && digest /= remote.digest
-          then offer ctx peer (Map.lookup peer.id index.table) msg.nonce else pure ""
-        void (reply (Checked { digest, sum: index.sum, ticket }))
+            checked reverse = reply (Checked { digest, sum: index.sum, reverse })
+        if newer && digest /= remote.digest then respond ctx peer msg.nonce checked
+        else void (checked false)
       Checked root
-        | Bytes.length root.digest == 32 && (root.ticket == "" || validToken root.ticket) ->
+        | Bytes.length root.digest == 32 && (not root.reverse || Map.isEmpty incoming) ->
             accept incoming (Just root)
-      Reverse ticket | validToken ticket && Array.null msg.changes -> redeem ctx peer msg.nonce ticket
       _ -> pure unit
   where
   local = ctx.session.local
   valid :: Heartbeat -> Boolean
   valid msg = msg.clusterId == local.clusterId && msg.recipient == local.nodeId &&
-    msg.sender /= local.nodeId && validId msg.sender && validToken msg.nonce
+    msg.sender /= local.nodeId && validId msg.sender && validNonce msg.nonce
 
 listen :: String -> Int -> Session -> Ref Gossip.Queue -> (Membership -> Effect Unit) -> Maybe Callback -> Aff Listener
 listen hostname port session queue merge callback = do
   pending <- liftEffect (Ref.new Nothing)
-  offers <- liftEffect (Ref.new [])
-  running <- liftEffect (Ref.new 0)
+  running <- liftEffect (Ref.new Map.empty)
   closed <- AVar.empty
-  let context = { session, queue, pending, offers, running, callback, closed }
+  let context = { session, queue, pending, running, callback, closed }
       onData = mkEffectFn4 \socket bytes source addr ->
         catchException (const (pure unit)) (receive context merge socket bytes source addr)
   socket <- toAffE $ bindUdp { hostname, port, socket: { "data": onData, error: pure unit } }
@@ -143,22 +130,11 @@ close (Listener l) = do
   void (Signal.tryPut unit l.context.closed)
   closeSocket l.socket
 
--- This control datagram never advances the gossip queue. A lost request
--- falls back to a normal connection from the probing peer.
-invite :: Listener -> Node -> String -> String -> Effect Boolean
-invite (Listener { socket, context }) peer nonce ticket = catchException (const (pure false)) do
-  let { clusterId, nodeId } = context.session.local
-      msg = { clusterId, sender: nodeId, recipient: peer.id, nonce, kind: Reverse ticket, changes: [] }
-  case toMaybe (heartbeatCodec.encode msg) of
-    Just bytes | Bytes.length bytes <= Gossip.maxDatagram -> send socket bytes peer.port peer.host
-    _ -> pure false
-
 -- Retry once before marking a peer unreachable. A single dropped packet
 -- can lose either the probe or its ACK. If neither send was queued, there
 -- is no evidence about the peer's health.
-probe :: Listener -> Node -> Boolean -> Aff { sent :: Boolean, reply :: Maybe Reply }
-probe (Listener { socket, context }) peer requestRoot = do
-  nonce <- liftEffect uuid
+probe :: Listener -> Node -> Boolean -> String -> Aff { sent :: Boolean, reply :: Maybe Reply }
+probe (Listener { socket, context }) peer requestRoot nonce = do
   reply <- AVar.empty
   let acquire = liftEffect (Ref.write (Just { peer, nonce, requestRoot, reply }) context.pending)
       release _ = liftEffect (Ref.write Nothing context.pending)

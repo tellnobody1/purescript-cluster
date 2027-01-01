@@ -25,7 +25,7 @@ header {
       removed: true
     }
   }
-  ticket: ""
+  nonce: ""
 }
 expansion { speculative {} }
 changes { id: "a" host: "127.0.0.1" port: 7946 revision: 1 removed: false }

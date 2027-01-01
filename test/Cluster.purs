@@ -60,7 +60,7 @@ wire response branches heartbeat rootAck = do
       level tree = { children: map Merkle.summary (Merkle.children tree), leaves: [] }
       syncHeader tree =
         { clusterId: "test", sender: "a", recipient: "b", root: Merkle.summary tree
-        , firstLevel: level tree, ticket: ""
+        , firstLevel: level tree, nonce: ""
         }
       leaf = Merkle.insert a Merkle.empty
       request tree = Wire.emptyFrame { header = notNull (syncHeader tree) }
@@ -163,28 +163,27 @@ wire response branches heartbeat rootAck = do
   overLimit <- encode Wire.syncFrameCodec (grouped 47)
   malformed [ overLimit ]
   -- These short headers have a single-byte length. Both the empty
-  -- first level and the empty ticket are mandatory.
+  -- first level and the empty nonce are mandatory.
   for_ [ Merkle.empty, leaf ] \tree -> do
     let value = request tree
     bytes <- encode Wire.syncFrameCodec value
     let firstLevel = Bytes.fromArray [ 42, 0 ]
-        noTicket = Bytes.fromArray [ 50, 0 ]
+        noNonce = Bytes.fromArray [ 50, 0 ]
         base = Bytes.slice bytes 2 (Bytes.length bytes - 4 - Bytes.length expansion - Bytes.length pending)
         header = nested 10
-    check (bytes == Bytes.concatAll [ header (Bytes.concatAll [ base, firstLevel, noTicket ]), expansion, pending ]
+    check (bytes == Bytes.concatAll [ header (Bytes.concatAll [ base, firstLevel, noNonce ]), expansion, pending ]
       && toMaybe (Wire.syncFrameCodec.decode bytes) == Just value)
       "Incorrect sync header field presence"
-    for_ [ [ noTicket ], [ firstLevel ], [ firstLevel, noTicket, noTicket ] ] \fields ->
+    for_ [ [ noNonce ], [ firstLevel ], [ firstLevel, noNonce, noNonce ] ] \fields ->
       malformed [ header (Bytes.concatAll (Array.cons base fields)), expansion, pending ]
   let probe = { clusterId: "test", sender: "a", recipient: "b", nonce: "00000000-0000-4000-8000-000000000001"
               , kind: Wire.Probe, changes: [ b ] }
-      ticket = "00000000-0000-4000-8000-000000000002"
       sum = { high: 2097152.0, low: 4294967295.0 }
-      checked = Wire.Checked { digest: digest 65, sum, ticket }
+      checked reverse = Wire.Checked { digest: digest 65, sum, reverse }
   fixture Wire.heartbeatCodec probe heartbeat
   fixture Wire.heartbeatCodec
-    (probe { sender = "b", recipient = "a", kind = checked, changes = [ a ] }) rootAck
-  for_ [ Wire.Ack, Wire.Check { digest: digest 65, sum }, Wire.Reverse ticket ] \kind -> do
+    (probe { sender = "b", recipient = "a", kind = checked false, changes = [ a ] }) rootAck
+  for_ [ Wire.Ack, Wire.Check { digest: digest 65, sum }, checked true ] \kind -> do
     let msg = probe { kind = kind, changes = [] }
     bytes <- encode Wire.heartbeatCodec msg
     check (toMaybe (Wire.heartbeatCodec.decode bytes) == Just msg) "Lost a heartbeat kind"
@@ -195,14 +194,16 @@ wire response branches heartbeat rootAck = do
       rootDigest = nested 10 (digest 65)
       words = nested 18 <<< Bytes.fromArray
       bothWords = words [ 8, 0, 16, 0 ]
-      emptyTicket = Bytes.fromArray [ 26, 0 ]
+      direct = Bytes.fromArray [ 24, 0 ]
   invalid []
-  for_ [ [ 66, 0, 74, 0 ], [ 48, 0 ], [ 58, 0 ] ] \raw -> invalid [ Bytes.fromArray raw ]
+  for_ [ [ 66, 0, 74, 0 ], [ 34, 0, 66, 0 ], [ 48, 0 ], [ 58, 0 ] ] \raw ->
+    invalid [ Bytes.fromArray raw ]
   for_ [ [ 8, 0 ], [ 16, 0 ], [ 8, 0, 16, 0, 8, 1 ], [ 8, 0, 16, 0, 16, 1 ]
        , [ 8, 0, 16, 128, 128, 128, 128, 16 ] ] \raw ->
     invalid [ nested 50 (Bytes.concatAll [ rootDigest, words raw ]) ]
-  for_ [ [ rootDigest, bothWords ], [ rootDigest, emptyTicket ]
-       , [ rootDigest, bothWords, emptyTicket, emptyTicket ] ] \fields ->
+  for_ [ [ rootDigest, bothWords ], [ rootDigest, direct ]
+       , [ rootDigest, bothWords, direct, direct ]
+       , [ rootDigest, bothWords, Bytes.fromArray [ 24, 2 ] ] ] \fields ->
     invalid [ nested 58 (Bytes.concatAll fields) ]
   for_ [ [ a, a ], [ a { revision = 0.0 } ], [ a { host = "" } ], [ a { port = 0 } ]
        , [ b { host = a.host } ], [ b { port = 1 } ] ] \bad ->

@@ -334,7 +334,7 @@ udpOnly = withPeer (config "a" []) \a -> do
             bad = { id: "stale", host, port, revision: 1.0, removed: false }
             kind = case msg.kind of
               Wire.Check _ -> Wire.Checked
-                { digest: (Merkle.summary Merkle.empty).digest, sum: Reconcile.empty.sum, ticket: "" }
+                { digest: (Merkle.summary Merkle.empty).digest, sum: Reconcile.empty.sum, reverse: false }
               _ -> Wire.Ack
             reply nonce changes = do
               raw <- encode Wire.heartbeatCodec

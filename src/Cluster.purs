@@ -212,51 +212,45 @@ applyTracked core target failed incoming = do
   unless valid (throw "Cluster sync peer replaced")
   catchException failed (accept core target view incoming)
 
--- The probe source proved it received our one-use ticket. It might be
--- joining through a seed and not have a membership record yet.
+-- An implicit invitation has no extra challenge. Only dial the current
+-- contact for this ID, including a configured seed during bootstrap.
 callBack :: Core -> Udp.Callback
-callBack core peer ticket = do
-  target <- liftEffect do
-    ensureOpen core
-    view <- Ref.read core.view
-    track view.index.table peer
-  Tcp.requestWithTicket core.config.host ticket peer core.session (applyTracked core target throwException)
+callBack core peer nonce = do
+  ensureOpen core
+  view <- Ref.read core.view
+  case Map.lookup peer.id view.contacts of
+    Just node | node.port == peer.port && Membership.sameHost node.host peer.host -> do
+      target <- track view.index.table node
+      pure (Just (Tcp.requestWithNonce core.config.host nonce node core.session
+        (applyTracked core target throwException)))
+    _ -> pure Nothing
 
-data Route = Matched | Direct | Invite String String
+currentPeer :: Core -> Tracked -> Effect Boolean
+currentPeer core target = do
+  ensureOpen core
+  view <- Ref.read core.view
+  valid <- unchanged view.index.table target
+  pure (valid && Map.lookup target.node.id view.contacts == Just target.node)
 
-sync :: Cluster -> Tracked -> Route -> Aff Boolean
-sync _ _ Matched = pure true
-sync (Cluster c) target route = do
-  -- Local storage errors propagate through either direction. A failed
-  -- handoff or transport can retry in the ordinary direction.
-  failure <- liftEffect (Ref.new Nothing)
-  let core = c.core
-      failed err = Ref.write (Just err) failure *> throwException err
-      applyBatch = applyTracked core target failed
-      current = do
-        ensureOpen core
-        view <- Ref.read core.view
-        valid <- unchanged view.index.table target
-        pure (valid && Map.lookup target.node.id view.contacts == Just target.node)
-      handle incoming = do
-        valid <- liftEffect current
-        unless valid (liftEffect (throw "Cluster sync peer replaced"))
-        incoming.run applyBatch
-      exchange action = do
-        valid <- liftEffect current
-        if not valid then pure false
-        else do
-          result <- attempt action
-          liftEffect (Ref.read failure) >>= traverse_ throwError
-          pure (either (const false) identity result)
-      direct node = exchange (Tcp.request node core.session applyBatch $> true)
-  reversed <- case route of
-    Invite nonce ticket -> exchange (Tcp.awaitReverse c.tcp target.node ticket
-      (Udp.invite c.udp target.node nonce ticket) handle)
-    _ -> pure false
-  complete <- if reversed then pure true else direct target.node
+-- Transport failures can retry directly. A local storage failure must
+-- escape the tick without another attempt in either direction.
+exchange :: Core -> Tracked -> (Sync.Apply -> Aff Boolean) -> Aff Boolean
+exchange core target start = do
+  valid <- liftEffect (currentPeer core target)
+  if not valid then pure false
+  else do
+    failure <- liftEffect (Ref.new Nothing)
+    let failed err = Ref.write (Just err) failure *> throwException err
+    result <- attempt (start (applyTracked core target failed))
+    liftEffect (Ref.read failure) >>= traverse_ throwError
+    pure (either (const false) identity result)
+
+direct :: Core -> Tracked -> Aff Boolean
+direct core target = do
+  let request node = exchange core target \apply -> Tcp.request node core.session apply $> true
+  complete <- request target.node
   case Map.lookup target.node.id core.seeds of
-    Just seed | not complete && seed /= target.node -> direct seed
+    Just seed | not complete && seed /= target.node -> request seed
     _ -> pure complete
 
 recordHealth :: Core -> Node -> Reachability -> Effect Unit
@@ -278,6 +272,33 @@ advance rotation ordinary peer synced
     untilSync <- if bootstrap then randomInt 0 3 else pure 29
     pure { probe, sync: peer.id, untilSync, bootstrap }
 
+-- Register before sending a scheduled check. Finish or discard the
+-- invitation before any direct retry, including when the UDP reply is lost.
+probePeer :: Cluster -> Tracked -> String -> Maybe Tcp.Invitation ->
+  Aff { sent :: Boolean, replied :: Boolean, complete :: Boolean }
+probePeer (Cluster c) target nonce invitation = do
+  let core = c.core
+  result <- Udp.probe c.udp target.node (isJust invitation) nonce
+  root <- liftEffect do
+    ensureOpen core
+    view <- Ref.read core.view
+    valid <- unchanged view.index.table target
+    case result.reply of
+      Just reply | valid && result.sent -> accept core target view reply.changes $> reply.root
+      _ -> pure Nothing
+  complete <- case invitation, root of
+    Just pending, Just remote -> do
+      latest <- liftEffect core.session.current
+      if (Merkle.summary latest.tree).digest == remote.digest then pure true
+      else if remote.reverse && RevisionSum.compare remote.sum latest.sum == GT then
+        exchange core target \apply -> Tcp.awaitReverse pending \incoming -> do
+          valid <- liftEffect (currentPeer core target)
+          unless valid (liftEffect (throw "Cluster sync peer replaced"))
+          incoming.run apply
+      else pure false
+    _, _ -> pure false
+  pure { sent: result.sent, replied: isJust result.reply, complete }
+
 roundTrip :: Cluster -> Aff Unit
 roundTrip cluster@(Cluster c) = do
   before <- liftEffect (Ref.read c.core.view)
@@ -287,31 +308,16 @@ roundTrip cluster@(Cluster c) = do
       selected = if scheduled then Membership.nextPeer rotation.sync before.contacts else ordinary
   for_ selected \peer -> do
     target <- liftEffect (track before.index.table peer)
-    probe <- Udp.probe c.udp peer scheduled
-    route <- liftEffect do
-      ensureOpen c.core
-      view <- Ref.read c.core.view
-      valid <- unchanged view.index.table target
-      case probe.reply of
-        Just reply | valid && probe.sent -> do
-          accept c.core target view reply.changes
-          case reply.root of
-            Nothing -> pure Direct
-            Just remote -> do
-              latest <- c.core.session.current
-              pure $
-                if (Merkle.summary latest.tree).digest == remote.digest then Matched
-                else if remote.ticket /= "" && RevisionSum.compare remote.sum latest.sum == GT
-                  then Invite reply.nonce remote.ticket
-                else Direct
-        _ -> pure Direct
-    complete <- if scheduled then sync cluster target route else pure false
+    nonce <- liftEffect Udp.newNonce
+    let check = probePeer cluster target nonce
+    result <- if scheduled then Tcp.withInvitation c.tcp peer nonce (check <<< Just) else check Nothing
+    complete <- if scheduled && not result.complete then direct c.core target else pure result.complete
     liftEffect do
       ensureOpen c.core
       current <- Ref.read c.core.view
       valid <- unchanged current.index.table target
-      when (valid && probe.sent) $
-        recordHealth c.core peer (if isJust probe.reply then Reachable else Unreachable)
+      when (valid && result.sent) $
+        recordHealth c.core peer (if result.replied then Reachable else Unreachable)
       advance rotation ordinary peer (complete && valid) >>= flip Ref.write c.rotation
 
 -- The caller sets the tick frequency. Overlapping ticks are skipped.
