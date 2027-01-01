@@ -52,8 +52,29 @@ wire header batch heartbeat branches rootAck = do
   let a = { id: "a", host: "127.0.0.1", port: 7946, revision: 1.0, removed: false }
       b = { id: "b", host: "", port: 0, revision: 4294967295.0, removed: true }
       digest n = Bytes.fromArray (Array.replicate 32 n)
-      root = { prefix: "", digest: digest 48, count: 2, revision: 0.0, removed: false }
-  fixture Wire.syncHeaderCodec { clusterId: "test", sender: "a", recipient: "b", root } header
+      syncHeader tree =
+        { clusterId: "test", sender: "a", recipient: "b", root: Merkle.summary tree
+        , firstLevel: { children: map Merkle.summary (Merkle.children tree) }
+        }
+      leaf = Merkle.insert a Merkle.empty
+  fixture Wire.syncHeaderCodec (syncHeader (Merkle.insert b leaf)) header
+  -- An ID can end at the root or continue with any of 65 characters.
+  let prefix = String.fromCharArray (Array.replicate 95 'p')
+      alphabet = String.toCharArray "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_."
+      addEdge tree c = Merkle.insert (b { id = prefix <> String.singleton c }) tree
+      full = syncHeader (foldl addEdge (Merkle.insert (b { id = prefix }) Merkle.empty) alphabet)
+  fullBytes <- encode Wire.syncHeaderCodec full
+  check (Array.length full.firstLevel.children == 66 && Bytes.length fullBytes <= Sync.maxPayload
+    && toMaybe (Wire.syncHeaderCodec.decode fullBytes) == Just full)
+    "Maximum first level did not fit in a single TCP header"
+  -- An empty first_level still occupies a field tag and zero length.
+  for_ [ Merkle.empty, leaf ] \tree -> do
+    let value = syncHeader tree
+    bytes <- encode Wire.syncHeaderCodec value
+    let omitted = Bytes.slice bytes 0 (Bytes.length bytes - 2)
+    check (bytes == Bytes.concatAll [ omitted, Bytes.fromArray [ 42, 0 ] ]
+      && toMaybe (Wire.syncHeaderCodec.decode bytes) == Just value
+      && toMaybe (Wire.syncHeaderCodec.decode omitted) == Nothing) "Incorrect first_level presence"
   fixture Wire.syncBranchesCodec
     { branches: [ { children:
         [ { prefix: "a", digest: digest 65, count: 1, revision: 1.0, removed: false }

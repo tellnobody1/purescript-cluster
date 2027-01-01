@@ -97,8 +97,9 @@ run config = bracket (Cluster.open config) (liftEffect <<< Cluster.close) \clust
    remains a gossip contact after removal so separated peers can reconcile.
    Remove obsolete seeds from configuration when decommissioning them.
 
-**Upgrade all peers together.** The UDP heartbeat format has changed. The
-TCP Merkle protocol, membership storage contract and public API are unchanged.
+**Upgrade all peers together.** The TCP handshake now requires the first
+level of the Merkle tree. The UDP heartbeat format, membership storage
+contract and public API are unchanged.
 
 ## What happens on a tick
 
@@ -147,14 +148,18 @@ change updates only its path to the root. The same records yield the same
 root in any insertion order, including after a restart. Local reachability,
 seed addresses and the UDP queue have no effect on the tree.
 
-1. Each peer captures an immutable view and sends a `SyncHeader` with the
-   cluster ID, sender, recipient and root summary. This fresh comparison
-   covers changes since the UDP check. Equal roots skip to the end markers.
-2. For differing roots, both peers walk the tree in ID order. They exchange
-   `SyncBranches` for differing prefixes, verify the child summaries against
-   their parent and skip matching subtrees. A missing subtree can travel as
-   one unit if it fits a batch. Larger subtrees are split into independently
-   verifiable ranges.
+1. Each peer captures an immutable view and sends one `SyncHeader` with the
+   cluster ID, sender, recipient, root summary and ordered summaries of the
+   root's children. Empty trees and single records carry an explicit empty
+   first level. Each peer verifies the first level against the advertised
+   root before using it. Equal roots skip to the end markers.
+2. Peers walk differing prefixes in ID order. The header supplies the first
+   comparison, saving a round trip when both roots need expansion. It can
+   carry up to 66 child summaries even if the trees have converged since
+   the UDP check. Peers send `SyncBranches` only for deeper comparisons,
+   verify each branch against its parent and skip matching subtrees.
+   A missing subtree can travel as one unit if it fits a batch. Larger
+   subtrees are split into independently verifiable ranges.
 3. Peers send missing records and newer versions in `SyncBatch` messages.
    A removal wins an equal revision. If live endpoints differ at the same
    revision, both peers send their version and apply the endpoint tie-break.

@@ -11,7 +11,7 @@ import Data.Foldable (all, foldl)
 import Data.List (List(..))
 import Data.List as List
 import Data.Map as Map
-import Data.Maybe (Maybe(..), isJust, maybe)
+import Data.Maybe (Maybe(..), isNothing, maybe)
 import Data.Nullable (toMaybe)
 import Data.String.CodeUnits as String
 import Data.Tuple (Tuple(..))
@@ -39,6 +39,7 @@ readMessage channel codec = do
   maybe (throwError (error "Malformed cluster sync message")) pure (toMaybe (codec.decode bytes))
 
 type Pair = { here :: Tree, there :: Summary }
+type Roots = { local :: Summary, remote :: Summary, firstLevel :: Wire.Branch }
 data Work = Expand Pair | Transfer Pair
 
 covers :: Summary -> Summary -> Boolean
@@ -66,24 +67,21 @@ plan pair@{ here, there } = case Merkle.summary here of
 
 -- Compressed paths need not have the same length. Split the ancestor
 -- and pair its children by edge, including the empty edge for a terminal ID.
-descend :: Pair -> Wire.Branch -> Maybe (List Work)
-descend { here, there } { children } = do
+descend :: Pair -> Array Summary -> List Work
+descend { here, there } children =
   let local = Merkle.summary here
       splitLocal = covers local there
       splitRemote = covers there local
-      valid = if splitRemote then Merkle.verify there children else Array.null children
       parent = if splitLocal then local.prefix else there.prefix
       key = Merkle.edge parent
       left tree = Tuple (key (Merkle.summary tree).prefix) { here: tree, there: Merkle.summary Merkle.empty }
       right info = Tuple (key info.prefix) { here: Merkle.empty, there: info }
-  if valid then
-    let ours = if local.count == 0 then Map.empty
-          else Map.fromFoldable (map left (if splitLocal then Merkle.children here else [ here ]))
-        theirs = if there.count == 0 then Map.empty
-          else Map.fromFoldable (map right (if splitRemote then children else [ there ]))
-        aligned = Map.unionWith (\a b -> a { there = b.there }) ours theirs
-    in Just (List.concatMap plan (List.fromFoldable aligned))
-  else Nothing
+      ours = if local.count == 0 then Map.empty
+        else Map.fromFoldable (map left (if splitLocal then Merkle.children here else [ here ]))
+      theirs = if there.count == 0 then Map.empty
+        else Map.fromFoldable (map right (if splitRemote then children else [ there ]))
+      aligned = Map.unionWith (\a b -> a { there = b.there }) ours theirs
+  in List.concatMap plan (List.fromFoldable aligned)
 
 -- Resolve nearby branches together, even when a few leaves separate
 -- them. A branch has at most one child per ID character plus the terminal
@@ -103,24 +101,40 @@ window = take batchSize Nil Nil
       in take (budget - cost task) (Cons task items) next tail
     _ -> { items: List.reverse items, pairs: Array.fromFoldable (List.reverse pairs), rest: work }
 
-expand :: Channel -> Boolean -> List Work -> Array Pair -> Aff (List Work)
-expand channel initiator items pairs = do
-  let describe { here, there } =
-        { children: if covers (Merkle.summary here) there then map Merkle.summary (Merkle.children here) else [] }
-      local = map describe pairs
-      send = unless (all (Array.null <<< _.children) local) $
-        encode Wire.syncBranchesCodec { branches: local } >>= channel.send
-      needsRemote { here, there } = covers there (Merkle.summary here)
-      -- Replace each expansion in place to preserve ascending ID order.
+branch :: Tree -> Wire.Branch
+branch tree = { children: map Merkle.summary (Merkle.children tree) }
+
+-- Compressed root prefixes can differ. One side may need the other's
+-- first level several steps later. Only deeper branches go on the wire.
+expand :: Channel -> Boolean -> Roots -> List Work -> Array Pair -> Aff (List Work)
+expand channel initiator roots items pairs = do
+  let describe { here, there }
+        | covers (Merkle.summary here) there && Merkle.summary here /= roots.local = Just (branch here)
+        | otherwise = Nothing
+      known { here, there }
+        | not (covers there (Merkle.summary here)) = Just []
+        | there == roots.remote = Just roots.firstLevel.children
+        | otherwise = Nothing
+      outgoing = Array.mapMaybe describe pairs
+      expected = Array.length (Array.filter (isNothing <<< known) pairs)
+      send = unless (Array.null outgoing) $
+        encode Wire.syncBranchesCodec { branches: outgoing } >>= channel.send
+      -- Consume exactly one branch per unresolved expansion, in ID order.
       refine Nil Nil = Just Nil
-      refine (Cons (Expand pair) rest) (Cons branch tail) = (<>) <$> descend pair branch <*> refine rest tail
+      refine (Cons (Expand pair) rest) remote = case known pair of
+        Just children -> next children remote
+        Nothing -> case remote of
+          Cons { children } tail | Merkle.verify pair.there children -> next children tail
+          _ -> Nothing
+        where
+        next children tail = (descend pair children <> _) <$> refine rest tail
       refine (Cons task@(Transfer _) rest) remote = Cons task <$> refine rest remote
       refine _ _ = Nothing
   when initiator send
-  { branches } <- if all (not <<< needsRemote) pairs
-    then pure { branches: map (const { children: [] }) pairs }
+  { branches } <- if expected == 0
+    then pure { branches: [] }
     else readMessage channel Wire.syncBranchesCodec
-  unless (Array.length pairs == Array.length branches) (throwError (error "Unexpected branch count"))
+  unless (Array.length branches == expected) (throwError (error "Unexpected branch count"))
   case refine items (List.fromFoldable branches) of
     Nothing -> throwError (error "Invalid Merkle branch")
     Just next -> do
@@ -168,9 +182,10 @@ receiveRanges channel apply = pump ""
         pump next.previous next.ranges
       _ -> throwError (error "Invalid Merkle membership batch")
 
-walk :: Channel -> Boolean -> (Membership -> Effect Unit) -> List Work -> Aff Unit
-walk channel initiator apply = step
+walk :: Channel -> Boolean -> (Membership -> Effect Unit) -> Tree -> Wire.SyncHeader -> Aff Unit
+walk channel initiator apply tree header = step (plan { here: tree, there: header.root })
   where
+  roots = { local: Merkle.summary tree, remote: header.root, firstLevel: header.firstLevel }
   step Nil = pure unit
   step work = do
     let { items, pairs, rest } = window work
@@ -180,7 +195,7 @@ walk channel initiator apply = step
       if initiator then send *> receive else receive *> send
       step rest
     else do
-      refined <- expand channel initiator items pairs
+      refined <- expand channel initiator roots items pairs
       step (refined <> rest)
   outgoing (Transfer { here }) | (Merkle.summary here).count > 0 = Just here
   outgoing _ = Nothing
@@ -192,21 +207,24 @@ exchange channel { local, current } expected apply = do
   let advertise recipient = do
         tree <- liftEffect current
         encode Wire.syncHeaderCodec
-          { clusterId: local.clusterId, sender: local.nodeId, recipient, root: Merkle.summary tree } >>= channel.send
+          { clusterId: local.clusterId, sender: local.nodeId, recipient
+          , root: Merkle.summary tree, firstLevel: branch tree
+          } >>= channel.send
         pure tree
       receive = do
-        { clusterId, sender, recipient, root } <- readMessage channel Wire.syncHeaderCodec
+        header@{ clusterId, sender, recipient, root, firstLevel } <- readMessage channel Wire.syncHeaderCodec
+        let valid = if root.count > 1 then Merkle.verify root firstLevel.children
+              else Merkle.valid root && Array.null firstLevel.children
         unless (clusterId == local.clusterId && recipient == local.nodeId && validId sender
-          && sender /= recipient && all (_ == sender) expected && Merkle.valid root) $
+          && sender /= recipient && all (_ == sender) expected && valid) $
           throwError (error "Invalid cluster sync header")
-        pure { sender, root }
-  pair <- case expected of
+        pure header
+  case expected of
     Just peer -> do
-      here <- advertise peer
-      { root } <- receive
-      pure { here, there: root }
+      tree <- advertise peer
+      header <- receive
+      walk channel true apply tree header
     Nothing -> do
-      { sender, root } <- receive
-      here <- advertise sender
-      pure { here, there: root }
-  walk channel (isJust expected) apply (plan pair)
+      header <- receive
+      tree <- advertise header.sender
+      walk channel false apply tree header

@@ -12,8 +12,11 @@ import Proto.Message (Message, alternative, boolean, byteString, choice, field, 
 import Proto.Uint8Array (Uint8Array)
 
 -- Spago consumers need no codegen step. Tests check the codecs against protoc.
-type SyncHeader = { clusterId :: String, sender :: String, recipient :: String, root :: Summary }
 type Branch = { children :: Array Summary }
+type SyncHeader =
+  { clusterId :: String, sender :: String, recipient :: String
+  , root :: Summary, firstLevel :: Branch
+  }
 type SyncBranches = { branches :: Array Branch }
 type SyncBatch = { changes :: Array Change }
 
@@ -46,11 +49,12 @@ summaryCodec = message $
 
 syncHeaderCodec :: Message SyncHeader
 syncHeaderCodec = message $
-  (\clusterId sender recipient root -> { clusterId, sender, recipient, root })
+  (\clusterId sender recipient root firstLevel -> { clusterId, sender, recipient, root, firstLevel })
     <$> field "cluster_id" _.clusterId (required 1 string)
     <*> field "sender" _.sender (required 2 string)
     <*> field "recipient" _.recipient (required 3 string)
     <*> field "root" _.root (required 4 summaryCodec)
+    <*> field "first_level" _.firstLevel (required 5 branchCodec)
 
 branchCodec :: Message Branch
 branchCodec = message $

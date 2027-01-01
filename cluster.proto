@@ -18,12 +18,14 @@ message Summary {
   bool removed = 5;
 }
 
-// Peers compare their roots before descending into differing branches.
+// Advertise the root and its ordered children from the same immutable view.
 message SyncHeader {
   string cluster_id = 1;
   string sender = 2;
   string recipient = 3;
   Summary root = 4;
+  // Always present. Leaf and empty roots carry an empty branch.
+  Branch first_level = 5;
 }
 
 message Branch {
@@ -31,6 +33,7 @@ message Branch {
 }
 
 message SyncBranches {
+  // Only deeper branches needed from this sender, in traversal order.
   repeated Branch branches = 1;
 }
 

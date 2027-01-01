@@ -60,7 +60,8 @@ verify :: Aff Unit
 verify = do
   let header msg = encode Wire.syncHeaderCodec msg >>= liftEffect <<< Frame.encode <<< Just
       batch changes = encode Wire.syncBatchCodec { changes } >>= liftEffect <<< Frame.encode <<< Just
-      expand node = encode Wire.syncBranchesCodec { branches: [ { children: map Merkle.summary (Merkle.children node) } ] }
+      level node = { children: map Merkle.summary (Merkle.children node) }
+      expand node = encode Wire.syncBranchesCodec { branches: [ level node ] }
         >>= liftEffect <<< Frame.encode <<< Just
       a = { id: "a", host: "", port: 0, revision: 2.0, removed: true }
       b = { id: "b", host, port: 7946, revision: 1.0, removed: false }
@@ -71,14 +72,17 @@ verify = do
       tree = Merkle.insert b (Merkle.insert a Merkle.empty)
       shared = Merkle.insert c Merkle.empty
       client = Merkle.insert c tree
-      root = Merkle.summary client
-      request = { clusterId: "test", sender: "client", recipient: "server", root }
+      describe node =
+        { clusterId: "test", sender: "client", recipient: "server"
+        , root: Merkle.summary node, firstLevel: level node
+        }
+      request = describe client
+      root = request.root
+      children = request.firstLevel.children
       serverId = { clusterId: request.clusterId, nodeId: request.recipient }
       clientId = { clusterId: request.clusterId, nodeId: request.sender }
-      response local = header (request { sender = "server", recipient = "client", root = Merkle.summary local })
-  hello <- header request
-  branches <- expand client
-  let start = Bytes.concatAll [ hello, branches ]
+      response local = header ((describe local) { sender = "server", recipient = "client" })
+  start <- header request
   first <- batch [ a ]
   second <- batch [ b ]
   finish <- liftEffect (Frame.encode Nothing)
@@ -100,6 +104,11 @@ verify = do
           unless (Bytes.length reply == 0 || reply == answer) $
             throwError (error "Invalid stream received an unexpected response")
           expectBatches expected
+        rejectHeader wrong = do
+          bad <- header wrong
+          reply <- raw port [ Bytes.concatAll [ bad, first, finish ] ] false
+          unless (Bytes.length reply == 0) $ throwError (error "Answered a malformed header")
+          expectBatches []
     -- C is shared, so A and B each have their own verifiable leaf range.
     -- Every valid batch survives an incomplete or invalid suffix.
     reject [ start, first, second ] true [ onlyA, onlyB ]
@@ -113,18 +122,20 @@ verify = do
     -- Individually valid records must still reproduce the advertised root.
     wrongBatch <- batch [ a, moved ]
     reject [ start, wrongBatch, finish ] false []
-    wrongLeaf <- batch [ moved ]
-    reject [ start, first, wrongLeaf, finish ] false [ onlyA ]
+    movedBatch <- batch [ moved ]
+    reject [ start, first, movedBatch, finish ] false [ onlyA ]
     reject [ start, first, finish ] false [ onlyA ]
     reject [ finish ] false []
     for_ [ request { clusterId = "other" }, request { sender = "server" }, request { recipient = "other" }
          , request { root = root { digest = Bytes.fromArray [ 0 ] } }
          , request { root = root { count = -1 } }
-         , request { root = root { revision = 1.0 } } ] \wrong -> do
-      bad <- header wrong
-      reply <- raw port [ Bytes.concatAll [ bad, first, finish ] ] false
-      unless (Bytes.length reply == 0) $ throwError (error "Answered a malformed header")
-      expectBatches []
+         , request { root = root { revision = 1.0 } }
+         , request { firstLevel = { children: [] } }
+         , request { firstLevel = { children: Array.drop 1 children } }
+         , request { firstLevel = { children: Array.reverse children } }
+         , request { root = Merkle.summary shared }
+         , request { root = Merkle.summary Merkle.empty }
+         ] rejectHeader
 
     -- The first two writes split the header length and payload. The final
     -- write also contains two complete batches and the end marker.
@@ -136,17 +147,63 @@ verify = do
       throwError (error "Failed to reassemble fragmented and coalesced frames")
     expectBatches [ onlyA, onlyB ]
 
-    -- The forged expansion is structurally valid for another root.
-    forged <- expand (Merkle.insert moved client)
-    reject [ hello, forged, finish ] false []
+    -- A matching root cannot excuse a forged first level.
+    liftEffect (Ref.write client local)
+    rejectHeader (request { firstLevel = level (Merkle.insert moved client) })
+
+    -- Both roots branch. The client sends C and the server sends moved B
+    -- immediately after their headers, without a separate branch exchange.
+    let changed = Merkle.insert moved tree
+    liftEffect (Ref.write changed local)
+    third <- batch [ c ]
+    changedHeader <- response changed
+    direct <- raw port [ Bytes.concatAll [ start, third, finish ] ] false
+    unless (direct == Bytes.concatAll [ changedHeader, movedBatch, finish ]) $
+      throwError (error "Expected a record batch directly after the TCP header")
+    expectBatches [ Map.singleton c.id c ]
+
+    -- A disagreement below B still needs one verified expansion.
+    let child = b { id = "b2" }
+        oldB = Merkle.insert child (Merkle.insert b Merkle.empty)
+        newB = Merkle.insert moved oldB
+        nested = Merkle.insert a newB
+    liftEffect (Ref.write nested local)
+    nestedStart <- header (describe (Merkle.insert a oldB))
+    nestedAnswer <- response nested
+    oldBranch <- expand oldB
+    newBranch <- expand newB
+    reject [ nestedStart, newBranch, finish ] false []
+    extra <- encode Wire.syncBranchesCodec { branches: [ level oldB, level oldB ] }
+      >>= liftEffect <<< Frame.encode <<< Just
+    reject [ nestedStart, extra, finish ] false []
+    deep <- raw port [ Bytes.concatAll [ nestedStart, oldBranch, finish ] ] false
+    unless (deep == Bytes.concatAll [ nestedAnswer, newBranch, movedBatch, finish ]) $
+      throwError (error "Expected just the deeper branch after the TCP header")
+    expectBatches []
+
+    -- The client's root is B, while the server has B one level down.
+    -- Only the server should expand B, even after aligning the prefixes.
+    narrow <- header (describe oldB)
+    both <- batch [ a, moved ]
+    wider <- raw port [ Bytes.concatAll [ narrow, finish ] ] false
+    unless (wider == Bytes.concatAll [ nestedAnswer, newBranch, both, finish ]) $
+      throwError (error "Did not reuse the client's first level after aligning prefixes")
+    expectBatches []
+
+    liftEffect (Ref.write oldB local)
+    wide <- header (describe nested)
+    narrowAnswer <- response oldB
+    narrower <- raw port [ Bytes.concatAll [ wide, newBranch, both, finish ] ] false
+    unless (narrower == Bytes.concatAll [ narrowAnswer, finish ]) $
+      throwError (error "Repeated the server's first level after aligning prefixes")
+    expectBatches [ Map.insert moved.id moved onlyA ]
 
     -- With no shared leaf the two rows form one range. Neither half
     -- can be applied independently of the advertised subtree digest.
     liftEffect (Ref.write Merkle.empty local)
-    missing <- header (request { root = Merkle.summary tree })
+    missing <- header (describe tree)
     reject [ missing, first, second, finish ] false []
 
-    let changed = Merkle.insert moved tree
     liftEffect (Ref.write changed local)
 
     let peer = { id: "server", host, port }
