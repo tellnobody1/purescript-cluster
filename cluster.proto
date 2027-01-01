@@ -9,7 +9,7 @@ message Change {
   bool removed = 5;
 }
 
-// Full membership exchanged over TCP.
+// Complete local membership, encoded inside Snapshot.
 message State {
   string cluster_id = 1;
   string node_id = 2;
@@ -22,10 +22,17 @@ message Snapshot {
   uint32 crc32 = 2;
 }
 
-// One length-prefixed request and one length-prefixed State per TCP connection.
-message Exchange {
-  string recipient = 1;
-  State state = 2;
+// Each direction of a TCP exchange begins with its own header.
+message SyncHeader {
+  string cluster_id = 1;
+  string sender = 2;
+  string recipient = 3;
+}
+
+// Nonempty batches in strictly increasing ID order across the stream.
+// A zero-length frame terminates the stream, even for an empty table.
+message SyncBatch {
+  repeated Change changes = 1;
 }
 
 // A UDP heartbeat or its reply. Each carries only pending changes.

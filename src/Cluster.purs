@@ -8,6 +8,7 @@ import Prelude
 import Cluster.Gossip as Gossip
 import Cluster.Membership (Membership)
 import Cluster.Membership as Membership
+import Cluster.Sync as Sync
 import Cluster.Tcp as Tcp
 import Cluster.Udp as Udp
 import Cluster.Wire as Wire
@@ -32,7 +33,6 @@ import Effect.Ref (Ref)
 import Effect.Ref as Ref
 import Proto.Message (encode)
 import Proto.Uint8Array (Uint8Array)
-import Proto.Uint8Array as Bytes
 
 type Node = Membership.Node
 
@@ -54,7 +54,6 @@ type Config =
 type View =
   { table :: Membership
   , contacts :: Map String Node
-  , encoded :: Uint8Array
   , health :: Map String Reachability
   }
 
@@ -77,33 +76,22 @@ newtype Cluster = Cluster
   , idle :: AVar Unit
   }
 
--- Leave room for the recipient and framing of the nested State in Exchange.
-checkSize :: Uint8Array -> Effect Unit
-checkSize bytes = when (Bytes.length bytes > Tcp.maxFrame - 128) $
-  throw "Membership exceeds the full synchronization limit"
-
-validate :: Config -> String -> Wire.State -> Maybe Membership
-validate config expected state
-  | state.clusterId == config.clusterId && state.nodeId == expected = Membership.fromChanges state.changes
-  | otherwise = Nothing
-
-encodeState :: Config -> Membership -> Effect Uint8Array
-encodeState { clusterId, nodeId } table = do
-  bytes <- encode Wire.stateCodec { clusterId, nodeId, changes: Array.fromFoldable table }
-  checkSize bytes
-  pure bytes
+identityOf :: Config -> Sync.Identity
+identityOf { clusterId, nodeId } = { clusterId, nodeId }
 
 loadView :: Config -> Map String Node -> Effect View
 loadView config seeds = do
-  let view table encoded =
-        { table, encoded, health: Map.empty, contacts: Membership.contacts config.nodeId seeds table }
+  let view table = { table, health: Map.empty, contacts: Membership.contacts config.nodeId seeds table }
+      restore state
+        | state.clusterId == config.clusterId && state.nodeId == config.nodeId =
+            Membership.fromChanges state.changes
+        | otherwise = Nothing
   config.storage.load >>= case _ of
-    Nothing -> view Map.empty <$> encodeState config Map.empty
+    Nothing -> pure (view Map.empty)
     Just stored -> do
       encoded <- maybe (throw "Invalid snapshot or checksum") pure (Wire.restore stored)
-      checkSize encoded
-      case toMaybe (Wire.stateCodec.decode encoded) >>= validate config config.nodeId of
-        Just table -> pure (view table encoded)
+      case toMaybe (Wire.stateCodec.decode encoded) >>= restore of
+        Just table -> pure (view table)
         Nothing -> throw "Invalid membership snapshot or mismatched cluster or node ID"
 
 -- Opening a node never enrolls it. Bind TCP first so port zero can select
@@ -132,7 +120,9 @@ open config = generalBracket start
     rotation <- liftEffect $ Ref.new
       { probe: config.nodeId, sync: config.nodeId, untilSync: 0, bootstrap: true }
     idle <- AVar.new unit
-    tcp <- Tcp.listen config.host config.port (acceptSync core)
+    let current = _.table <$> Ref.read core.view
+    tcp <- Tcp.listen config.host config.port (identityOf config) current \changes ->
+      merge core changes *> current
     catchError (do
       number <- liftEffect $ Tcp.port tcp
       udp <- Udp.listen config.host number config.clusterId config.nodeId core.queue (merge core)
@@ -156,12 +146,13 @@ ensureOpen core = do
 -- snapshots neither reset the budget nor extend the lifetime of a change.
 commit :: Core -> View -> Membership.Update -> Effect Unit
 commit core old { table, changes } = unless (Array.null changes) do
-  encoded <- encodeState core.config table
+  let { clusterId, nodeId } = core.config
+  encoded <- encode Wire.stateCodec { clusterId, nodeId, changes: Array.fromFoldable table }
   Wire.snapshot encoded >>= core.config.storage.save
   let contacts = Membership.contacts core.config.nodeId core.seeds table
       health = foldl (\acc entry -> Map.delete entry.id acc) old.health changes
   Ref.modify_ (Gossip.enqueue changes) core.queue
-  Ref.write { table, encoded, contacts, health } core.view
+  Ref.write { table, contacts, health } core.view
 
 merge :: Core -> Membership -> Effect Unit
 merge core incoming = unless (Map.isEmpty incoming) do
@@ -192,25 +183,11 @@ members (Cluster c) = do
         | otherwise = Just { id: entry.id, host: entry.host, port: entry.port, reachability: status entry.id }
   pure (Array.mapMaybe member (Array.fromFoldable view.table))
 
-acceptSync :: Core -> Uint8Array -> Effect (Maybe Uint8Array)
-acceptSync core bytes = case toMaybe (Wire.exchangeCodec.decode bytes) of
-  Just { recipient, state: raw }
-    | recipient == core.config.nodeId
-    , Just state <- toMaybe (Wire.stateCodec.decode raw)
-    , state.nodeId /= recipient && Membership.validId state.nodeId
-    , Just incoming <- validate core.config state.nodeId state -> do
-        merge core incoming
-        Just <<< _.encoded <$> Ref.read core.view
-  _ -> pure Nothing
-
 -- A configured address is an alternate route, never an administrative
 -- change. The peer must still identify the expected cluster and node.
-sync :: Core -> Uint8Array -> Node -> Aff (Maybe Membership)
-sync core state peer = do
-  request <- encode Wire.exchangeCodec { recipient: peer.id, state }
-  let exchange target = do
-        result <- attempt (Tcp.request target.host target.port request)
-        pure (hush result >>= toMaybe <<< Wire.stateCodec.decode >>= validate core.config peer.id)
+sync :: Core -> Membership -> Node -> Aff (Maybe Membership)
+sync core table peer = do
+  let exchange target = hush <$> attempt (Tcp.request target (identityOf core.config) table)
   response <- exchange peer
   case response, Map.lookup peer.id core.seeds of
     Nothing, Just seed | seed /= peer -> exchange seed
@@ -241,7 +218,7 @@ roundTrip (Cluster c) = do
   let next cursor = Membership.nextPeer cursor before.contacts
   for_ (next rotation.probe) \peer -> do
     let target = if rotation.untilSync == 0 then next rotation.sync else Nothing
-        full = maybe (pure Nothing) (sync c.core before.encoded) target
+        full = maybe (pure Nothing) (sync c.core before.table) target
     Tuple probe response <- sequential $
       Tuple <$> parallel (Udp.probe c.udp peer) <*> parallel full
     liftEffect do

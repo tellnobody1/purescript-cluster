@@ -9,8 +9,9 @@ import Cluster.Wire as Wire
 import Control.Promise (Promise, toAffE)
 import Data.Array as Array
 import Data.Either (isLeft)
-import Data.Foldable (any, for_)
-import Data.Maybe (Maybe(..))
+import Data.Foldable (any, fold, for_)
+import Data.Map as Map
+import Data.Maybe (Maybe(..), maybe)
 import Data.Nullable (toMaybe)
 import Effect (Effect)
 import Effect.Aff (Aff, attempt, bracket, error, throwError)
@@ -213,21 +214,48 @@ udpOnly = withPeer (config "a" []) \a -> do
     check (map (Array.length <<< _.changes) packets == [ 1, 1, 1, 0 ]) "Incorrect UDP retransmission budget"
 
 -- No UDP listener on the destination. TCP must still repair membership,
--- but a successful snapshot exchange cannot stand in for the missing ACK.
+-- but a successful stream cannot stand in for the missing ACK.
 tcpOnly :: Aff Unit
 tcpOnly = withPeer (config "a" []) \a -> do
-  let handle bytes = case toMaybe (Wire.exchangeCodec.decode bytes) of
-        Just { recipient: "b", state: raw }
-          | Just state <- toMaybe (Wire.stateCodec.decode raw), state.nodeId == "a" -> do
-              let added = active { id: "c", host, port: 7946 }
-              Just <$> encode Wire.stateCodec (state { nodeId = "b", changes = [ added ] })
-        _ -> pure Nothing
-  bracket (Tcp.listen host 0 handle) (liftEffect <<< Tcp.close) \server -> do
+  let identityB = { clusterId: "test", nodeId: "b" }
+      table = Map.singleton "c" (active { id: "c", host, port: 7946 })
+      start = Tcp.listen host 0 identityB (pure table) (pure <<< Map.union table)
+  bracket start (liftEffect <<< Tcp.close) \server -> do
     port <- liftEffect $ Tcp.port server
     liftEffect $ Cluster.join a.cluster { id: "b", host, port }
     Cluster.gossip a.cluster
     expectIds a [ "b", "c" ]
     expectHealth a "b" Unreachable
+
+-- B sends more than 4 MiB of tombstones. A's live record sorts last in
+-- the return stream, so B cannot learn it from an incomplete response.
+largeSync :: Aff Unit
+largeSync = do
+  let prefix = fold (Array.replicate 91 "x")
+      changes = map (removed <<< append prefix <<< show) (Array.range 10000 48999)
+      last = active { id: "z", host, port: 7946 }
+      store = do
+        writes <- Ref.new 0
+        saved <- Ref.new Nothing
+        let save bytes = Ref.write (Just bytes) saved *> Ref.modify_ (_ + 1) writes
+        pure { writes, storage: { load: Ref.read saved, save } }
+  receiver <- liftEffect store
+  sender <- liftEffect store
+  let optsA = (config "a" []) { storage = receiver.storage }
+      optsB seeds = (config "b" seeds) { storage = sender.storage }
+  withRestored optsA [ last ] \a ->
+    withRestored (optsB [ a.node ]) changes \b -> do
+      Cluster.gossip b.cluster
+      expectIds b [ "z" ]
+  for_ [ receiver, sender ] \side -> do
+    count <- liftEffect $ Ref.read side.writes
+    check (count == 1) "Expected one durable write for the complete TCP stream"
+  saved <- liftEffect receiver.storage.load
+  received <- maybe (throwError (error "Missing or corrupt snapshot")) pure (saved >>= Wire.restore)
+  check (Bytes.length received > 4 * 1024 * 1024) "Expected a state larger than 4 MiB"
+  let state = toMaybe (Wire.stateCodec.decode received)
+  check (map _.changes state == Just (Array.snoc changes last)) "Missing records after streaming"
+  withPeer (optsB []) \restarted -> expectIds restarted [ "z" ]
 
 mutualRemoval :: Aff Unit
 mutualRemoval = withPeer (config "a" []) \a -> withPeer (config "b" [ a.node ]) \b -> do
@@ -252,3 +280,4 @@ verify = do
   udpOnly
   tcpOnly
   mutualRemoval
+  largeSync

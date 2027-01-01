@@ -99,10 +99,6 @@ even when the number of peers divides the sync interval.
   exchange, each failure schedules another attempt in one to four active ticks,
   chosen at random. After that, full synchronization runs every 30 active ticks
   to repair lost, displaced or expired deltas.
-  Each connection carries one request and one response, each prefixed with a
-  four-byte big-endian length. Frames allow up to 4 MiB of payload. The snapshot
-  limit reserves 128 bytes for the request envelope. Each side has a three-second
-  deadline. The listener accepts up to 16 simultaneous exchanges.
 
 When both are due, they run concurrently. The node waits for both results,
 discards replies from peers replaced during the round, and saves the combined
@@ -116,6 +112,28 @@ entry has `id`, `host`, `port` and `reachability`. Use the full set for placemen
 Remote reachability starts at `Unknown` and follows local UDP outcomes
 (`Reachable` or `Unreachable`). This hint may be a cycle old. It resets on
 restart and never changes ownership.
+
+## TCP synchronization
+
+The initiator streams its membership first. The receiver merges the completed
+stream and sends its resulting membership back over the same connection.
+Each direction uses the same sequence.
+
+1. A `SyncHeader` identifies the cluster, sender and recipient.
+2. Zero or more nonempty `SyncBatch` messages carry records in strictly
+   increasing node ID order, including removals.
+3. A zero-length frame completes the stream, including an empty membership.
+
+Every frame starts with a four-byte big-endian payload length. Each payload
+is at most 64 KiB. There is no byte limit on the complete membership.
+The sender walks an immutable view one batch at a time and pauses when the
+socket's write buffer fills. The receiver stages only winning changes and
+checks them against the latest local view before committing. Invalid or
+interrupted streams leave that direction's staged changes unapplied.
+
+Each listener admits up to 16 concurrent exchanges. Connections close after
+10 seconds of inactivity or two minutes in total. All peers must speak the
+streaming protocol.
 
 ## Persistence and conflicts
 
@@ -136,11 +154,9 @@ resurrect old membership. Rejoin through a peer that has seen the removal.
 Sequence changes to the same ID and wait for convergence before relying on their
 order. The protocol provides eventual convergence without a cluster-wide commit.
 
-**Capacity limit.** The complete merged `State` on every node must fit in
-4 MiB minus 128 bytes, including all retained removals. Leave room for changes
-made during a partition. Two partitions can each fit individually yet exceed
-the limit together. In that case nodes reject the oversized merge and cannot
-converge through gossip alone.
+Plan memory for the membership table, staged changes and retained removals.
+Local persistence still encodes the full checksummed snapshot on each commit.
+Size the store for the combined membership after partitions heal.
 
 ## Develop
 

@@ -1,6 +1,6 @@
 module Cluster.Membership
   ( Node, Endpoint, Membership, Update, validId, validHost, canonicalHost, sameHost, validEndpoint
-  , fromChanges, merge, change, contacts, nextPeer
+  , normalizeChange, fromChanges, wins, merge, change, contacts, nextPeer
   ) where
 
 import Prelude
@@ -15,7 +15,6 @@ import Data.Map as Map
 import Data.Maybe (Maybe(..), fromMaybe)
 import Data.String (Pattern(..), contains)
 import Data.String.CodeUnits as String
-import Data.Tuple (Tuple(..))
 
 type Node = { id :: String, host :: String, port :: Int }
 type Endpoint = { host :: String, port :: Int }
@@ -49,31 +48,36 @@ validEndpoint :: forall r. { host :: String, port :: Int | r } -> Boolean
 validEndpoint node = validHost node.host && between 1 65535 node.port
   && node.host /= "0.0.0.0" && canonicalHost node.host /= "::"
 
+normalizeChange :: Change -> Maybe Change
+normalizeChange entry
+  | not (validId entry.id && entry.revision > 0.0) = Nothing
+  | entry.removed = if entry.host == "" && entry.port == 0 then Just entry else Nothing
+  | validEndpoint entry = Just (entry { host = canonicalHost entry.host })
+  | otherwise = Nothing
+
 fromChanges :: Array Change -> Maybe Membership
-fromChanges changes =
-  let
-    normalize entry = Tuple entry.id (entry { host = canonicalHost entry.host })
-    table = Map.fromFoldable (map normalize changes)
-    valid entry = validId entry.id && entry.revision > 0.0 &&
-      (if entry.removed then entry.host == "" && entry.port == 0 else validEndpoint entry)
-  in
-    if all valid changes && Map.size table == Array.length changes then Just table
-    else Nothing
+fromChanges = Array.foldRecM insert Map.empty
+  where
+  insert table raw = do
+    entry <- normalizeChange raw
+    if Map.member entry.id table then Nothing
+    else Just (Map.insert entry.id entry table)
 
 -- Concurrent changes to one ID can share a revision. Removal wins a tie,
 -- then host and port order break ties between simultaneous joins.
+wins :: Membership -> Change -> Boolean
+wins table entry = case Map.lookup entry.id table of
+  Nothing -> true
+  Just old
+    | entry.revision /= old.revision -> entry.revision > old.revision
+    | entry.removed /= old.removed -> entry.removed
+    | entry.host /= old.host -> entry.host > old.host
+    | otherwise -> entry.port > old.port
+
 merge :: Membership -> Membership -> Update
 merge table incoming =
-  let winners = Map.filter wins incoming
+  let winners = Map.filter (wins table) incoming
   in { table: Map.union winners table, changes: Array.fromFoldable winners }
-  where
-  wins entry = case Map.lookup entry.id table of
-    Nothing -> true
-    Just old
-      | entry.revision /= old.revision -> entry.revision > old.revision
-      | entry.removed /= old.removed -> entry.removed
-      | entry.host /= old.host -> entry.host > old.host
-      | otherwise -> entry.port > old.port
 
 change :: String -> Maybe Endpoint -> Membership -> Either String Update
 change id endpoint table

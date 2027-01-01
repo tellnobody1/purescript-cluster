@@ -1,6 +1,6 @@
 module Cluster.Wire
-  ( Change, State, Exchange, Heartbeat
-  , stateCodec, exchangeCodec, heartbeatCodec
+  ( Change, State, SyncHeader, SyncBatch, Heartbeat
+  , stateCodec, syncHeaderCodec, syncBatchCodec, heartbeatCodec
   , snapshot, restore
   ) where
 
@@ -16,9 +16,8 @@ import Proto.Uint8Array (Uint8Array)
 type Change = { id :: String, host :: String, port :: Int, revision :: Number, removed :: Boolean }
 type State = { clusterId :: String, nodeId :: String, changes :: Array Change }
 
--- A nested Protobuf message is length-delimited. Pass the cached encoding
--- through directly and decode it only for requests addressed to this node.
-type Exchange = { recipient :: String, state :: Uint8Array }
+type SyncHeader = { clusterId :: String, sender :: String, recipient :: String }
+type SyncBatch = { changes :: Array Change }
 
 type Heartbeat =
   { clusterId :: String, sender :: String, recipient :: String
@@ -58,11 +57,16 @@ restore bytes = do
   saved <- toMaybe (snapshotCodec.decode bytes)
   if crc32 saved.state == saved.crc32 then Just saved.state else Nothing
 
-exchangeCodec :: Message Exchange
-exchangeCodec = message $
-  (\recipient state -> { recipient, state })
-    <$> field "recipient" _.recipient (required 1 string)
-    <*> field "state" _.state (required 2 byteString)
+syncHeaderCodec :: Message SyncHeader
+syncHeaderCodec = message $
+  (\clusterId sender recipient -> { clusterId, sender, recipient })
+    <$> field "cluster_id" _.clusterId (required 1 string)
+    <*> field "sender" _.sender (required 2 string)
+    <*> field "recipient" _.recipient (required 3 string)
+
+syncBatchCodec :: Message SyncBatch
+syncBatchCodec = message $
+  (\changes -> { changes }) <$> field "changes" _.changes (repeated 1 changeCodec)
 
 heartbeatCodec :: Message Heartbeat
 heartbeatCodec = message $
