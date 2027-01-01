@@ -97,32 +97,40 @@ run config = bracket (Cluster.open config) (liftEffect <<< Cluster.close) \clust
    remains a gossip contact after removal so separated peers can reconcile.
    Remove obsolete seeds from configuration when decommissioning them.
 
+**Upgrade all peers together.** The UDP heartbeat format has changed. The
+TCP Merkle protocol, membership storage contract and public API are unchanged.
+
 ## What happens on a tick
 
-Both transports start with the next ID after the local node and wrap around
-in sorted order. They advance independently so every peer gets a TCP sync
-even when the number of peers divides the sync interval.
+Each active tick probes one peer over UDP. A probe and its acknowledgment
+carry up to 1,200 bytes each, including any recent changes. The queue retains
+at most 256 distinct changes. A newer change replaces its predecessor. Each
+change rotates through up to three sends.
 
-- **UDP** probes one peer in ID order. A probe and its acknowledgment carry up to
-  1,200 bytes each, including any recent changes. The queue retains at most
-  256 distinct changes. A newer change replaces its predecessor. Each change
-  rotates through up to three sends. The sender retries a missed acknowledgment
-  once after 350 ms and waits another 350 ms before marking the peer unreachable.
-  If neither send was queued locally, the previous health hint is preserved.
-- **TCP** starts on the first tick with a peer. Until the first successful
-  exchange, each failure schedules another attempt in one to four active ticks,
-  chosen at random. After that, Merkle synchronization runs every
-  30 active ticks to repair lost, displaced or expired deltas.
+The first tick with a peer requests a Merkle root. Until a check succeeds,
+the node retries after one to four active ticks, chosen at random. After a
+matching root or a successful TCP exchange, checks run every 30 active ticks.
 
-When both are due, they run concurrently. The node commits each TCP batch
-as it arrives, then merges the UDP reply separately when both finish. If
-another operation replaces a peer during the round, the node discards that
-peer's remaining replies. A rejoin learned through the same TCP exchange
-can still be followed by more batches. UDP health applies only to the
-probed endpoint.
-Overlapping ticks are skipped. Either transport can make progress when the
-other is unavailable. Closing the cluster stops both listeners and interrupts
-an outstanding tick.
+- On an **ordinary tick**, the acknowledgment carries no digest.
+- On a **scheduled tick**, the responder applies the probe's changes and
+  returns its current 32-byte root digest in the acknowledgment. The caller
+  applies the reply's changes before comparing roots. Matching roots complete
+  the check without a TCP connection. Different roots trigger TCP repair.
+- If no valid acknowledgment arrives, the caller retries once after 350 ms
+  and waits another 350 ms before marking the peer unreachable. On a scheduled
+  tick it then tries TCP. TCP success alone cannot mark the peer reachable.
+  If neither UDP send was queued, the previous health hint remains.
+
+Ordinary probes and scheduled checks rotate independently in sorted ID order,
+starting after the local ID. This lets every peer receive a root check even
+when the number of peers divides the check interval. If the scheduled peer
+differs from the next ordinary peer, the ordinary peer keeps its turn.
+
+The caller checks the reply's nonce, sender, endpoint and expected digest
+length. If another operation replaces the peer during the round, the caller
+discards that peer's remaining replies. A rejoin learned during the exchange
+can still be followed by more batches. Overlapping ticks are skipped. Closing
+the cluster stops both listeners and interrupts an outstanding tick.
 
 `Cluster.members cluster` returns active members in stable ID order. Each
 entry has `id`, `host`, `port` and `reachability`. Use the full set for placement.
@@ -140,8 +148,8 @@ root in any insertion order, including after a restart. Local reachability,
 seed addresses and the UDP queue have no effect on the tree.
 
 1. Each peer captures an immutable view and sends a `SyncHeader` with the
-   cluster ID, sender, recipient and root summary. Equal roots skip straight
-   to the end markers. This also covers changes learned through UDP.
+   cluster ID, sender, recipient and root summary. This fresh comparison
+   covers changes since the UDP check. Equal roots skip to the end markers.
 2. For differing roots, both peers walk the tree in ID order. They exchange
    `SyncBranches` for differing prefixes, verify the child summaries against
    their parent and skip matching subtrees. A missing subtree can travel as
@@ -168,9 +176,7 @@ The next exchange compares the current roots and skips records that already
 match. No per-peer progress needs to be stored or restored.
 
 Each listener admits up to 16 concurrent exchanges. Connections close after
-10 seconds of inactivity or two minutes in total. The Merkle TCP protocol
-is incompatible with earlier releases. Upgrade all peers together. The UDP
-format and membership storage contract are unchanged.
+10 seconds of inactivity or two minutes in total.
 
 ## Persistence and conflicts
 

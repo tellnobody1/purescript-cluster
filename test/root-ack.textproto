@@ -1,0 +1,6 @@
+cluster_id: "test"
+sender: "b"
+recipient: "a"
+nonce: "00000000-0000-4000-8000-000000000001"
+changes { id: "a" host: "127.0.0.1" port: 7946 revision: 1 removed: false }
+ack: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"

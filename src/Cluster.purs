@@ -19,12 +19,11 @@ import Data.Foldable (all, foldl, for_, traverse_)
 import Data.Map (Map)
 import Data.Map as Map
 import Data.Maybe (Maybe(..), fromMaybe, isJust, maybe)
-import Data.Traversable (traverse)
 import Data.Tuple (Tuple(..))
 import Effect (Effect)
 import Effect.AVar (AVar)
 import Effect.AVar as Signal
-import Effect.Aff (Aff, attempt, bracket, catchError, generalBracket, parallel, sequential, throwError)
+import Effect.Aff (Aff, attempt, bracket, catchError, generalBracket, throwError)
 import Effect.Aff.AVar as AVar
 import Effect.Class (liftEffect)
 import Effect.Exception (catchException, throw, throwException)
@@ -130,7 +129,7 @@ open config = generalBracket start
     tcp <- Tcp.listen config.host config.port core.session (merge core)
     catchError (do
       number <- liftEffect $ Tcp.port tcp
-      udp <- Udp.listen config.host number config.clusterId config.nodeId core.queue (merge core)
+      udp <- Udp.listen config.host number core.session core.queue (merge core)
       pure (Cluster { core, tcp, udp, port: number, rotation, idle }))
       \err -> liftEffect (Tcp.close tcp) *> throwError err
 
@@ -186,9 +185,8 @@ members (Cluster c) = do
         | otherwise = Just { id: entry.id, host: entry.host, port: entry.port, reachability: status entry.id }
   pure (Array.mapMaybe member (Array.fromFoldable view.table))
 
--- Track the two peer records for this round. A TCP batch may itself
--- announce a rejoin. A replacement from outside the round invalidates
--- further replies from that peer, even at the same address.
+-- Follow a rejoin learned from this round's UDP reply or TCP batches.
+-- An external replacement invalidates the round even at the same address.
 type Tracked = { node :: Node, expected :: Ref (Maybe Change) }
 
 track :: Membership -> Node -> Effect Tracked
@@ -199,8 +197,14 @@ track table node = do
 unchanged :: Membership -> Tracked -> Effect Boolean
 unchanged table peer = (_ == Map.lookup peer.node.id table) <$> Ref.read peer.expected
 
-sync :: Core -> Tracked -> Tracked -> Aff Boolean
-sync core probe target = do
+accept :: Core -> Tracked -> View -> Membership -> Effect Unit
+accept core target view incoming = unless (Map.isEmpty incoming) do
+  let update = Membership.merge view.table incoming
+  commit core view update
+  Ref.write (Map.lookup target.node.id update.table) target.expected
+
+sync :: Core -> Tracked -> Aff Boolean
+sync core target = do
   -- Only transport failures can use the fallback seed. Propagate local
   -- storage errors to the caller of gossip.
   failure <- liftEffect (Ref.new Nothing)
@@ -210,16 +214,11 @@ sync core probe target = do
         view <- Ref.read core.view
         valid <- unchanged view.table target
         unless valid (throw "Cluster sync peer replaced")
-        keepProbe <- unchanged view.table probe
-        let update = Membership.merge view.table incoming
-            follow peer = Ref.write (Map.lookup peer.node.id update.table) peer.expected
-        catchException failed (commit core view update)
-        follow target
-        when keepProbe (follow probe)
+        catchException failed (accept core target view incoming)
       exchange node = do
         view <- liftEffect (Ref.read core.view)
         valid <- liftEffect (unchanged view.table target)
-        if not valid then pure false
+        if not valid || Map.lookup target.node.id view.contacts /= Just target.node then pure false
         else do
           result <- attempt (Tcp.request node core.session applyBatch)
           liftEffect (Ref.read failure) >>= traverse_ throwError
@@ -237,37 +236,47 @@ recordHealth core peer outcome = Ref.modify_ update core.view
       view { health = Map.insert peer.id outcome view.health }
     _ -> view
 
--- Rotate UDP and TCP independently so periodic sync reaches every peer
--- even when the number of peers divides the sync interval.
-advance :: Rotation -> Node -> Maybe Node -> Boolean -> Effect Rotation
-advance rotation peer target synced = case target of
-  Nothing -> pure (rotation { probe = peer.id, untilSync = rotation.untilSync - 1 })
-  Just node -> do
+-- A scheduled check uses this tick's heartbeat. Only consume the next
+-- ordinary turn if the scheduled peer was also due for a health check.
+advance :: Rotation -> Maybe Node -> Node -> Boolean -> Effect Rotation
+advance rotation ordinary peer synced
+  | rotation.untilSync > 0 = pure (rotation { probe = peer.id, untilSync = rotation.untilSync - 1 })
+  | otherwise = do
     let bootstrap = rotation.bootstrap && not synced
+        probe = if ordinary == Just peer then peer.id else rotation.probe
     untilSync <- if bootstrap then randomInt 0 3 else pure 29
-    pure { probe: peer.id, sync: node.id, untilSync, bootstrap }
+    pure { probe, sync: peer.id, untilSync, bootstrap }
 
 roundTrip :: Cluster -> Aff Unit
 roundTrip (Cluster c) = do
   before <- liftEffect (Ref.read c.core.view)
   rotation <- liftEffect (Ref.read c.rotation)
-  let next cursor = Membership.nextPeer cursor before.contacts
-  for_ (next rotation.probe) \peer -> do
-    let target = if rotation.untilSync == 0 then next rotation.sync else Nothing
-    probed <- liftEffect (track before.table peer)
-    remote <- liftEffect (traverse (track before.table) target)
-    let exchange = maybe (pure false) (sync c.core probed) remote
-    Tuple probe complete <- sequential $
-      Tuple <$> parallel (Udp.probe c.udp peer) <*> parallel exchange
+  let ordinary = Membership.nextPeer rotation.probe before.contacts
+      scheduled = rotation.untilSync == 0
+      selected = if scheduled then Membership.nextPeer rotation.sync before.contacts else ordinary
+  for_ selected \peer -> do
+    target <- liftEffect (track before.table peer)
+    probe <- Udp.probe c.udp peer scheduled
+    matched <- liftEffect do
+      ensureOpen c.core
+      view <- Ref.read c.core.view
+      valid <- unchanged view.table target
+      case probe.reply of
+        Just reply | valid && probe.sent -> do
+          accept c.core target view reply.changes
+          if scheduled then do
+            latest <- c.core.session.current
+            pure ((Merkle.summary latest).digest == reply.digest)
+          else pure false
+        _ -> pure false
+    complete <- if scheduled && not matched then sync c.core target else pure matched
     liftEffect do
       ensureOpen c.core
       current <- Ref.read c.core.view
-      validProbe <- unchanged current.table probed
-      validSync <- maybe (pure false) (unchanged current.table) remote
-      when (validProbe && probe.sent) do
-        for_ probe.reply (merge c.core)
+      valid <- unchanged current.table target
+      when (valid && probe.sent) $
         recordHealth c.core peer (if isJust probe.reply then Reachable else Unreachable)
-      advance rotation peer target (complete && validSync) >>= flip Ref.write c.rotation
+      advance rotation ordinary peer (complete && valid) >>= flip Ref.write c.rotation
 
 -- The caller sets the tick frequency. Overlapping ticks are skipped.
 gossip :: Cluster -> Aff Unit

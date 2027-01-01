@@ -29,6 +29,7 @@ import Proto.Uint8Array (Uint8Array)
 import Proto.Uint8Array as Bytes
 import Test.Cluster.Gossip as Gossip
 import Test.Cluster.Loopback as Loopback
+import Test.Cluster.RootCheck as RootCheck
 import Test.Cluster.Store (store)
 import Test.Cluster.Tcp as Tcp
 
@@ -46,8 +47,8 @@ fixture codec value bytes = do
   encoded <- encode codec value
   check (encoded == bytes) "Encoded bytes differ from protoc"
 
-wire :: Uint8Array -> Uint8Array -> Uint8Array -> Uint8Array -> Effect Unit
-wire header batch heartbeat branches = do
+wire :: Uint8Array -> Uint8Array -> Uint8Array -> Uint8Array -> Uint8Array -> Effect Unit
+wire header batch heartbeat branches rootAck = do
   let a = { id: "a", host: "127.0.0.1", port: 7946, revision: 1.0, removed: false }
       b = { id: "b", host: "", port: 0, revision: 4294967295.0, removed: true }
       digest n = Bytes.fromArray (Array.replicate 32 n)
@@ -59,10 +60,16 @@ wire header batch heartbeat branches = do
         , { prefix: "b", digest: digest 66, count: 1, revision: 4294967295.0, removed: true }
         ] } ] } branches
   fixture Wire.syncBatchCodec { changes: [ a, b ] } batch
+  let probe = { clusterId: "test", sender: "a", recipient: "b", nonce: "00000000-0000-4000-8000-000000000001"
+              , kind: Wire.Probe false, changes: [ b ] }
+  fixture Wire.heartbeatCodec probe heartbeat
   fixture Wire.heartbeatCodec
-    { clusterId: "test", sender: "a", recipient: "b", nonce: "00000000-0000-4000-8000-000000000001"
-    , ack: false, changes: [ b ]
-    } heartbeat
+    (probe { sender = "b", recipient = "a", kind = Wire.Ack (digest 65), changes = [ a ] }) rootAck
+  -- The two-byte request_root field at the end is present even when false.
+  let partial = Bytes.slice heartbeat 0 (Bytes.length heartbeat - 2)
+      ambiguous = Bytes.concatAll [ heartbeat, Bytes.fromArray [ 58, 0 ] ]
+  for_ [ partial, ambiguous ] \invalid ->
+    check (toMaybe (Wire.heartbeatCodec.decode invalid) == Nothing) "Accepted a missing or repeated heartbeat kind"
   for_ [ [ a, a ], [ a { revision = 0.0 } ], [ a { host = "" } ], [ a { port = 0 } ]
        , [ b { host = a.host } ], [ b { port = 1 } ] ] \bad ->
     check (Membership.fromChanges bad == Nothing) "Invalid membership accepted"
@@ -201,15 +208,16 @@ persistence = do
     after <- Cluster.members blocked
     check (before == after) "Published a change after failed persistence"
 
-verify :: Uint8Array -> Uint8Array -> Uint8Array -> Uint8Array -> Effect (Promise Unit)
-verify header batch heartbeat branches = fromAff do
+verify :: Uint8Array -> Uint8Array -> Uint8Array -> Uint8Array -> Uint8Array -> Effect (Promise Unit)
+verify header batch heartbeat branches rootAck = fromAff do
   liftEffect do
-    wire header batch heartbeat branches
+    wire header batch heartbeat branches rootAck
     framing
     merkle
     convergence
     Gossip.verify
   persistence
   Tcp.verify
+  RootCheck.verify
   Loopback.verify
   liftEffect $ log "Cluster passed Protobuf, convergence, persistence, UDP gossip and Merkle TCP checks"

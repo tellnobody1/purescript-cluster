@@ -1,4 +1,6 @@
-module Test.Cluster.Loopback (verify) where
+module Test.Cluster.Loopback
+  ( verify, Socket, bindUdp, closeUdp, send, Peer, config, withPeer, host, removed, check
+  ) where
 
 import Prelude
 
@@ -182,8 +184,7 @@ restoredContacts = withPeer (config "a" []) \a ->
       Cluster.gossip b.cluster
       expectHealth b "a" Reachable
 
--- B's rejoin in the first TCP batch must not invalidate the matching UDP
--- reply or C's removal in a later batch.
+-- B's rejoin in the UDP reply must not invalidate the rest of the repair.
 concurrentRejoin :: Aff Unit
 concurrentRejoin = do
   let missing = tombstones 10000 10699
@@ -330,9 +331,12 @@ udpOnly = withPeer (config "a" []) \a -> do
         packets <- Ref.modify (flip Array.snoc msg) seen
         let n = Array.length packets
             bad = { id: "stale", host, port, revision: 1.0, removed: false }
+            digest = case msg.kind of
+              Wire.Probe true -> (Merkle.summary Merkle.empty).digest
+              _ -> Bytes.fromArray []
             reply nonce changes = do
               raw <- encode Wire.heartbeatCodec
-                (msg { sender = "b", recipient = "a", ack = true, nonce = nonce, changes = changes })
+                (msg { sender = "b", recipient = "a", kind = Wire.Ack digest, nonce = nonce, changes = changes })
               void (send socket raw port addr)
         when (n == 1) $ reply "00000000-0000-4000-8000-000000000099" [ bad ]
         when (n == 4) do

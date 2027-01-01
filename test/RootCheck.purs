@@ -1,0 +1,101 @@
+module Test.Cluster.RootCheck (verify) where
+
+import Prelude
+
+import Cluster as Cluster
+import Cluster.Gossip as Gossip
+import Cluster.Merkle as Merkle
+import Cluster.Tcp as Tcp
+import Cluster.Udp as Udp
+import Cluster.Wire as Wire
+import Control.Promise (toAffE)
+import Data.Array as Array
+import Data.Foldable (for_)
+import Data.Maybe (Maybe(..))
+import Data.Nullable (toMaybe)
+import Effect.Aff (Aff, bracket)
+import Effect.Class (liftEffect)
+import Effect.Ref as Ref
+import Effect.Uncurried (mkEffectFn4)
+import Proto.Message (encode)
+import Proto.Uint8Array as Bytes
+import Test.Cluster.Loopback (bindUdp, check, closeUdp, config, host, removed, send, withPeer)
+import Test.Cluster.Store (store)
+
+-- The responder must include the change from the probe in its ACK root.
+responder :: Aff Unit
+responder = withPeer (config "b" []) \b -> do
+  let change = removed "old"
+      tree = Merkle.insert change Merkle.empty
+      session = { local: { clusterId: "test", nodeId: "a" }, current: pure tree }
+  queue <- liftEffect (Ref.new (Gossip.enqueue [ change ] Gossip.empty))
+  bracket (Udp.listen host 0 session queue (const (pure unit))) (liftEffect <<< Udp.close) \udp -> do
+    scheduled <- Udp.probe udp b.node true
+    check (map _.digest scheduled.reply == Just (Merkle.summary tree).digest)
+      "Responder advertised its root before merging probe changes"
+    ordinary <- Udp.probe udp b.node false
+    check (map _.digest ordinary.reply == Just (Bytes.fromArray []))
+      "Ordinary heartbeat unexpectedly returned a root"
+
+-- Count TCP handshakes even when the trees would match and transfer no
+-- records. Two seeds exercise the independent rotation at a 30-tick interval.
+schedule :: Aff Unit
+schedule = do
+  let first = removed "first"
+      missing = removed "missing"
+      initial = Merkle.insert first Merkle.empty
+      complete = Merkle.insert missing initial
+      digest tree = (Merkle.summary tree).digest
+      plain = Bytes.fromArray []
+  probes <- liftEffect (Ref.new [])
+  handshakes <- liftEffect (Ref.new [])
+  tree <- liftEffect (Ref.new initial)
+  let serve nodeId use = do
+        let current = Ref.modify_ (flip Array.snoc nodeId) handshakes *> Ref.read tree
+            session = { local: { clusterId: "test", nodeId }, current }
+            receive socket bytes port addr = for_ (toMaybe (Wire.heartbeatCodec.decode bytes)) \msg -> do
+              seen <- Ref.modify (flip Array.snoc { nodeId, kind: msg.kind }) probes
+              root <- digest <$> Ref.read tree
+              let tick = Array.length seen
+                  reply nonce hash changes = do
+                    raw <- encode Wire.heartbeatCodec
+                      { clusterId: "test", sender: nodeId, recipient: "a", nonce, kind: Wire.Ack hash, changes }
+                    void (send socket raw port addr)
+                  stale = [ removed "stale" ]
+              -- A plain probe cannot accept a digest, and a root check
+              -- cannot accept a stale nonce, missing or truncated digest.
+              when (tick == 2) (reply msg.nonce root stale)
+              when (tick == 31) do
+                reply "00000000-0000-4000-8000-000000000099" (digest initial) []
+                reply msg.nonce plain stale
+                reply msg.nonce (Bytes.slice root 0 31) stale
+              let hash = if msg.kind == Wire.Probe true then root else plain
+              reply msg.nonce hash (if tick == 1 then [ first ] else [])
+        bracket (Tcp.listen host 0 session (const (pure unit))) (liftEffect <<< Tcp.close) \tcp -> do
+          port <- liftEffect (Tcp.port tcp)
+          let start = bindUdp { hostname: host, port, socket: { "data": mkEffectFn4 receive } }
+          bracket (toAffE start) (liftEffect <<< closeUdp) \_ -> use { id: nodeId, host, port }
+  serve "b" \b -> serve "c" \c -> do
+    saved <- liftEffect (store [])
+    withPeer ((config "a" [ b, c ]) { storage = saved.storage }) \a -> do
+      let tick = Cluster.gossip a.cluster
+      tick
+      calls <- liftEffect (Ref.read handshakes)
+      writes <- liftEffect saved.writes
+      check (Array.null calls && writes == [ [ first ] ]) "Compared roots before applying the UDP reply"
+      for_ (Array.range 2 30) (const tick)
+      liftEffect (Ref.write complete tree)
+      for_ (Array.range 31 61) (const tick)
+      seen <- liftEffect (Ref.read probes)
+      let scheduled = Array.filter (\p -> p.kind == Wire.Probe true) seen
+      check (map _.kind seen == map (\n -> Wire.Probe (mod n 30 == 1)) (Array.range 1 61)
+        && map _.nodeId scheduled == [ "b", "c", "b" ]) "Incorrect UDP root check schedule"
+      check (map _.nodeId (Array.slice 29 33 seen) == [ "c", "c", "b", "c" ])
+        "A scheduled check skipped the next ordinary peer"
+      allCalls <- liftEffect (Ref.read handshakes)
+      allWrites <- liftEffect saved.writes
+      check (allCalls == [ "c" ] && allWrites == [ [ first ], [ missing ] ])
+        "Unexpected TCP repair or invalid UDP changes"
+
+verify :: Aff Unit
+verify = responder *> schedule

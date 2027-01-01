@@ -1,5 +1,5 @@
 module Cluster.Wire
-  ( SyncHeader, Branch, SyncBranches, SyncBatch, Heartbeat
+  ( SyncHeader, Branch, SyncBranches, SyncBatch, Heartbeat, Kind(..)
   , syncHeaderCodec, syncBranchesCodec, syncBatchCodec, heartbeatCodec
   ) where
 
@@ -7,7 +7,9 @@ import Prelude
 
 import Cluster.Membership (Change)
 import Cluster.Merkle (Summary)
-import Proto.Message (Message, boolean, byteString, field, int32, message, repeated, required, string, uint32)
+import Data.Nullable (notNull, null)
+import Proto.Message (Message, alternative, boolean, byteString, choice, field, int32, message, repeated, required, string, uint32)
+import Proto.Uint8Array (Uint8Array)
 
 -- Spago consumers need no codegen step. Tests check the codecs against protoc.
 type SyncHeader = { clusterId :: String, sender :: String, recipient :: String, root :: Summary }
@@ -15,9 +17,13 @@ type Branch = { children :: Array Summary }
 type SyncBranches = { branches :: Array Branch }
 type SyncBatch = { changes :: Array Change }
 
+data Kind = Probe Boolean | Ack Uint8Array
+
+derive instance Eq Kind
+
 type Heartbeat =
   { clusterId :: String, sender :: String, recipient :: String
-  , nonce :: String, ack :: Boolean, changes :: Array Change
+  , nonce :: String, changes :: Array Change, kind :: Kind
   }
 
 changeCodec :: Message Change
@@ -60,10 +66,18 @@ syncBatchCodec = message $
 
 heartbeatCodec :: Message Heartbeat
 heartbeatCodec = message $
-  (\clusterId sender recipient nonce ack changes -> { clusterId, sender, recipient, nonce, ack, changes })
+  (\clusterId sender recipient nonce changes kind -> { clusterId, sender, recipient, nonce, changes, kind })
     <$> field "cluster_id" _.clusterId (required 1 string)
     <*> field "sender" _.sender (required 2 string)
     <*> field "recipient" _.recipient (required 3 string)
     <*> field "nonce" _.nonce (required 4 string)
-    <*> field "ack" _.ack (required 5 boolean)
-    <*> field "changes" _.changes (repeated 6 changeCodec)
+    <*> field "changes" _.changes (repeated 5 changeCodec)
+    <*> field "kind" _.kind (choice
+      [ alternative "request_root" 6 boolean Probe requestRoot
+      , alternative "ack" 7 byteString Ack digest
+      ])
+  where
+  requestRoot (Probe requested) = notNull requested
+  requestRoot _ = null
+  digest (Ack bytes) = notNull bytes
+  digest _ = null

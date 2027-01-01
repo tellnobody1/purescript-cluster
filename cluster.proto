@@ -40,12 +40,17 @@ message SyncBatch {
   repeated Change changes = 1;
 }
 
-// A UDP heartbeat or its reply. Each carries only pending changes.
+// A UDP probe or its reply. Both can carry pending changes.
 message Heartbeat {
   string cluster_id = 1;
   string sender = 2;
   string recipient = 3;
   string nonce = 4;
-  bool ack = 5;
-  repeated Change changes = 6;
+  repeated Change changes = 5;
+  oneof kind {
+    // True only on a scheduled membership check.
+    bool request_root = 6;
+    // Empty for ordinary probes, otherwise the 32-byte root after merging.
+    bytes ack = 7;
+  }
 }

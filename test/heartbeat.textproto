@@ -2,5 +2,5 @@ cluster_id: "test"
 sender: "a"
 recipient: "b"
 nonce: "00000000-0000-4000-8000-000000000001"
-ack: false
 changes { id: "b" host: "" port: 0 revision: 4294967295 removed: true }
+request_root: false

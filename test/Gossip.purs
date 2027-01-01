@@ -4,7 +4,7 @@ import Prelude
 
 import Cluster.Gossip (Queue, empty, enqueue, maxDatagram, packet)
 import Cluster.Membership (Change)
-import Cluster.Wire (Heartbeat, heartbeatCodec)
+import Cluster.Wire (Heartbeat, Kind(..), heartbeatCodec)
 import Data.Array as Array
 import Data.Maybe (Maybe(..))
 import Data.Nullable (toMaybe)
@@ -12,19 +12,19 @@ import Effect (Effect)
 import Effect.Exception (throw)
 import Proto.Uint8Array as Bytes
 
-header :: Heartbeat
-header =
+header :: Kind -> Heartbeat
+header kind =
   { clusterId: "test", sender: "a", recipient: "b"
-  , nonce: "00000000-0000-0000-0000-000000000001", ack: false, changes: []
+  , nonce: "00000000-0000-0000-0000-000000000001", kind, changes: []
   }
 
-send :: Queue -> Effect { changes :: Array Change, remaining :: Queue }
-send queue = case packet header queue of
+send :: Kind -> Queue -> Effect { changes :: Array Change, remaining :: Queue }
+send kind queue = case packet (header kind) queue of
   Nothing -> throw "Failed to pack heartbeat"
   Just { bytes, remaining } -> do
     when (Bytes.length bytes > maxDatagram) $ throw "Oversized datagram"
     case toMaybe (heartbeatCodec.decode bytes) of
-      Just msg | msg { changes = [] } == header -> pure { changes: msg.changes, remaining }
+      Just msg | msg { changes = [] } == header kind -> pure { changes: msg.changes, remaining }
       _ -> throw "Malformed gossip packet"
 
 verify :: Effect Unit
@@ -32,18 +32,19 @@ verify = do
   let change n = { id: "node-" <> show n, host: "127.0.0.1", port: 7946, revision: 1.0, removed: false }
       added = change 1
       removed = added { revision = 2.0, host = "", port = 0, removed = true }
-  first <- send (enqueue [ added ] empty)
-  a <- send (enqueue [ removed ] first.remaining)
-  b <- send a.remaining
-  c <- send b.remaining
-  done <- send c.remaining
+      rootAck = Ack (Bytes.fromArray (Array.replicate 32 123))
+  first <- send (Probe false) (enqueue [ added ] empty)
+  a <- send (Probe true) (enqueue [ removed ] first.remaining)
+  b <- send (Ack (Bytes.fromArray [])) a.remaining
+  c <- send rootAck b.remaining
+  done <- send (Probe false) c.remaining
   unless (first.changes == [ added ] && a.changes == [ removed ] && b.changes == a.changes
     && c.changes == a.changes && Array.null done.changes) $ throw "Stale or unbounded retransmission"
 
   let batch = map change (Array.range 1 300)
       expected = Array.takeEnd 256 batch
       drain items queue = do
-        next <- send queue
+        next <- send rootAck queue
         if Array.null next.changes then pure items
         else do
           when (Array.length items >= 768) $ throw "Resend queue did not drain"
