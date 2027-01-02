@@ -61,15 +61,14 @@ transmit ctx socket peer nonce kind = do
 validNonce :: String -> Boolean
 validNonce nonce = String.length nonce == 36 && validId nonce
 
--- Only dial after queueing the UDP reply. If that reply is lost, the
--- repeated check can confirm the same connection without opening another.
+-- Start TCP after queueing the reply, even when it carries gossip. The
+-- caller can discard the opening if those changes close the gap.
 respond :: Context -> Node -> String -> (Boolean -> Effect Boolean) -> Effect Unit
 respond ctx peer nonce reply = do
   running <- Ref.read ctx.running
-  pending <- Ref.read ctx.queue
   task <- case ctx.callback of
-    Just prepare | Gossip.isEmpty pending -> prepare peer nonce
-    _ -> pure Nothing
+    Just prepare -> prepare peer nonce
+    Nothing -> pure Nothing
   case task, Map.lookup peer.id running of
     Just start, Nothing | Map.size running < 16 -> do
       sent <- reply true
@@ -97,16 +96,18 @@ receive ctx merge socket bytes port host = when (Bytes.length bytes <= Gossip.ma
       Probe -> merge incoming *> void (reply Ack)
       Ack -> accept incoming Nothing
       Check remote | Bytes.length remote.digest == 32 -> do
+        before <- ctx.session.current
         merge incoming
         index <- ctx.session.current
         let digest = (Merkle.summary index.tree).digest
             newer = RevisionSum.compare index.sum remote.sum == GT
+            -- A check cannot introduce or replace its own callback target.
+            stable = not (Map.member peer.id incoming)
+              || Map.lookup peer.id before.table == Map.lookup peer.id index.table
             checked reverse = reply (Checked { digest, sum: index.sum, reverse })
-        if newer && digest /= remote.digest then respond ctx peer msg.nonce checked
+        if newer && digest /= remote.digest && stable then respond ctx peer msg.nonce checked
         else void (checked false)
-      Checked root
-        | Bytes.length root.digest == 32 && (not root.reverse || Map.isEmpty incoming) ->
-            accept incoming (Just root)
+      Checked root | Bytes.length root.digest == 32 -> accept incoming (Just root)
       _ -> pure unit
   where
   local = ctx.session.local

@@ -182,8 +182,8 @@ wire response branches heartbeat rootAck = do
       checked reverse = Wire.Checked { digest: digest 65, sum, reverse }
   fixture Wire.heartbeatCodec probe heartbeat
   fixture Wire.heartbeatCodec
-    (probe { sender = "b", recipient = "a", kind = checked false, changes = [ a ] }) rootAck
-  for_ [ Wire.Ack, Wire.Check { digest: digest 65, sum }, checked true ] \kind -> do
+    (probe { sender = "b", recipient = "a", kind = checked true, changes = [ a ] }) rootAck
+  for_ [ Wire.Ack, Wire.Check { digest: digest 65, sum }, checked false ] \kind -> do
     let msg = probe { kind = kind, changes = [] }
     bytes <- encode Wire.heartbeatCodec msg
     check (toMaybe (Wire.heartbeatCodec.decode bytes) == Just msg) "Lost a heartbeat kind"

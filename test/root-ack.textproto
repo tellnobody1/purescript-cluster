@@ -6,5 +6,5 @@ changes { id: "a" host: "127.0.0.1" port: 7946 revision: 1 removed: false }
 checked {
   digest: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
   sum { high: 2097152 low: 4294967295 }
-  reverse: false
+  reverse: true
 }

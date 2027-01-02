@@ -149,23 +149,32 @@ direction. Equal sums can hide conflicting records, and both peers can have
 updates. Only matching full roots let peers skip repair.
 
 Each scheduled check's nonce doubles as an invitation to open TCP back to
-the caller. If the responder has a larger sum and a different root, it sets
-`reverse = true` in the UDP reply and starts TCP as soon as it queues that
-reply, provided all three conditions hold.
+the caller. When the responder has a larger sum and a different root, it
+can set `reverse = true` and include queued gossip in the same UDP reply.
+It starts TCP as soon as it queues the reply. Without packet loss, either
+direction uses two UDP datagrams.
 
-- The caller's ID, source address and port match a current membership or
-  seed contact.
-- The responder has no queued gossip. Otherwise it sends the changes in
-  the reply and lets the caller compare roots after merging them.
-- A callback slot is available. Each node allows one active callback per
-  peer and 16 in total. A repeated check with the same nonce can reuse an
-  active callback.
+The caller's ID, source address and port must match a current membership
+or seed contact. If the check itself adds or replaces the caller's record,
+the responder leaves the connection to the caller. Each node allows one
+active callback per peer and 16 in total. A repeated check with the same
+nonce can reuse an active callback.
 
-The caller registers the nonce before sending the check. A TCP opening
-can arrive first. The caller holds one matching opening and waits for the
-UDP reply before applying any records. The reply must confirm the reverse
-direction, the roots must still differ and the responder must still be
-ahead. Without packet loss, either direction uses two UDP datagrams.
+The caller registers the nonce before sending the check and can hold one
+matching TCP opening if it arrives first. It saves winning changes from
+the UDP reply before comparing the full SHA-256 roots and revision sums
+again.
+
+- If gossip closes the gap, the caller discards the speculative opening.
+  This can cost a TCP connection and one opening frame. No record is saved
+  twice and no TCP acknowledgment is sent for an unused opening.
+- If the responder is still ahead and confirmed the reverse connection,
+  the caller processes the opening against the updated membership. When
+  XOR reconciliation recovers the remaining change, the caller verifies
+  it, saves it and acknowledges persistence in frame two.
+- If the roots differ and the caller has caught up or overtaken the
+  responder in revision sum, the caller discards the opening and dials
+  directly.
 
 If repair is still needed and the responder declines, the caller opens
 TCP directly. This can happen during bootstrap when the responder has
@@ -274,7 +283,8 @@ can still put it on the responder.
 
 A failed save suppresses the acknowledgment. If the roots already match
 or recovery falls back, the bucket field adds 1,283 bytes to an opening
-that includes it. A successful UDP root match still skips TCP entirely.
+that includes it. When roots already match at the responder, it opens no
+TCP connection.
 
 ### Compact Merkle hints
 

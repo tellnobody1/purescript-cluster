@@ -94,7 +94,7 @@ message RootReply {
   bytes digest = 1;
   RevisionSum sum = 2;
   // Explicit even when false. True if the responder is opening TCP
-  // using the check nonce. A reverse reply carries no changes.
+  // using the check nonce. Merge any reply changes before accepting TCP.
   bool reverse = 3;
 }
 

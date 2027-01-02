@@ -34,7 +34,7 @@ verify = do
       removed = added { revision = 2.0, host = "", port = 0, removed = true }
       digest = Bytes.fromArray (Array.replicate 32 123)
       sum = { high: 2097152.0, low: 4294967295.0 }
-      rootAck = Checked { digest, sum, reverse: false }
+      rootAck = Checked { digest, sum, reverse: true }
   first <- send Probe (enqueue [ added ] empty)
   a <- send (Check { digest, sum }) (enqueue [ removed ] first.remaining)
   b <- send Ack a.remaining

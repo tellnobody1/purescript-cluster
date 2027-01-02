@@ -28,8 +28,8 @@ import Test.Cluster.Loopback (bindUdp, check, closeUdp, config, host, removed, s
 import Test.Cluster.Store (store)
 
 data Scenario
-  = NewerCaller | NewerPeer | EqualSum | Covered | Overtaken
-  | Unconfirmed | LostReply | Dropped | FailedSave | Interrupted
+  = NewerCaller | NewerPeer | EqualSum | Unrelated | Partial | Covered | Overtaken
+  | Unconfirmed | LostReply | Dropped | FailedSave | FailedUdpSave | FailedTcpSave | Interrupted
 
 derive instance Eq Scenario
 
@@ -43,6 +43,8 @@ waitFor reason box = do
 direction :: Scenario -> Aff Unit
 direction scenario = do
   let bidirectional = scenario == Interrupted || scenario == Overtaken
+      partial = Array.elem scenario [ Partial, FailedUdpSave, FailedTcpSave ]
+      failed = Array.elem scenario [ FailedSave, FailedUdpSave, FailedTcpSave ]
       fresh = (removed "z") { revision = if bidirectional then 3.0 else 2.0 }
       extra = (removed "y") { revision = 1.0 }
       stale = fresh { revision = 1.0 }
@@ -55,10 +57,19 @@ direction scenario = do
       wrong = "12345678-1234-4567-89ab-000000000002"
       -- The extra tombstone puts the two sums on opposite sides of 2^32.
       shared = (removed "x") { revision = 4294967294.0 }
-      index = Reconcile.insert remote (Reconcile.insert shared Reconcile.empty)
+      base = Reconcile.insert remote (Reconcile.insert shared Reconcile.empty)
+      index = if partial then Reconcile.insert extra base else base
       local = { clusterId: "test", nodeId: "b" }
-      reverse = Array.elem scenario [ NewerPeer, Dropped, FailedSave, Interrupted ]
-      early = Array.elem scenario [ NewerPeer, Unconfirmed, LostReply ]
+      -- Partial leaves Z for TCP. Covered closes the gap, while Overtaken
+      -- puts A ahead with Y still to send in the ordinary direction.
+      gossip
+        | partial = [ extra ]
+        | scenario == Unrelated = [ shared ]
+        | scenario == Covered || scenario == Overtaken = [ fresh ]
+        | otherwise = []
+      speculative = not (Array.null gossip)
+      reverse = speculative || Array.elem scenario [ NewerPeer, Dropped, FailedSave, Interrupted ]
+      early = speculative || Array.elem scenario [ NewerPeer, Unconfirmed, LostReply ]
       failure = "directional save failed"
   saved <- liftEffect (store ([ shared, before ] <> if bidirectional then [ extra ] else []))
   calls <- liftEffect (Ref.new 0)
@@ -82,19 +93,17 @@ direction scenario = do
         for_ (toMaybe (Wire.heartbeatCodec.decode bytes)) \msg -> case msg.kind of
           Wire.Check _ -> do
             seen <- Ref.modify (flip Array.snoc msg.nonce) checks
-            -- A reverse announcement cannot also carry changes. Reject
-            -- the entire invalid datagram before receiving the valid one.
+            -- Duplicate IDs invalidate the entire announcement, even
+            -- when its nonce and digest are correct.
             when (scenario == Covered) do
               invalid <- encode Wire.heartbeatCodec
-                { clusterId: "test", sender: "b", recipient: "a", nonce: msg.nonce
-                , kind: Wire.Checked { digest: (Merkle.summary index.tree).digest, sum: index.sum, reverse: true }
-                , changes: [ removed "invalid" ]
+                { clusterId: "test", sender: "b", recipient: "a", nonce: msg.nonce, kind: reply
+                , changes: [ removed "invalid", removed "invalid" ]
                 }
               void (send socket invalid port addr)
             raw <- encode Wire.heartbeatCodec
               { clusterId: "test", sender: "b", recipient: "a", nonce: msg.nonce, kind: reply
-              -- Overtaken leaves A ahead after the ACK, with Y still to send.
-              , changes: if scenario == Covered || scenario == Overtaken then [ fresh ] else []
+              , changes: gossip
               }
             let ack = void (send socket raw port addr)
                 callback key = Tcp.requestWithNonce host key { id: "a", host: addr, port }
@@ -102,26 +111,30 @@ direction scenario = do
                 start = runAff_ (\result -> void (Signal.tryPut result done)) (callback msg.nonce)
             when (Array.length seen == 1) do
               if early then do
-                when (scenario == NewerPeer) start
+                when reverse start
                 -- Force the opening to race the ACK. A second connection
                 -- with another nonce cannot claim the pending check.
                 runAff_ (\result -> do
                   writes <- saved.writes
                   Ref.write (isLeft result && Array.null writes) guarded
                   unless (scenario == LostReply) ack) (callback wrong)
-                unless (scenario == NewerPeer) start
+                unless reverse start
               else do
                 ack
                 when (reverse && scenario /= Dropped) start
           _ -> pure unit
-      save rows = if scenario == FailedSave then throw failure else saved.storage.save rows
+      save rows
+        | scenario == FailedSave = throw failure
+        | scenario == FailedUdpSave && rows == [ extra ] = throw failure
+        | scenario == FailedTcpSave && rows == [ fresh ] = throw failure
+        | otherwise = saved.storage.save rows
   bracket (Tcp.listen host 0 session receiveBatch) (liftEffect <<< Tcp.close) \tcp -> do
     port <- liftEffect (Tcp.port tcp)
     let start = bindUdp { hostname: host, port, socket: { "data": mkEffectFn4 receive } }
         opts = (config "a" [ { id: "b", host, port } ]) { storage = saved.storage { save = save } }
     bracket (toAffE start) (liftEffect <<< closeUdp) \_ -> withPeer opts \a -> do
       tick <- attempt (Cluster.gossip a.cluster)
-      if scenario == FailedSave then
+      if failed then
         check (either ((_ == failure) <<< message) (const false) tick) "Lost a reverse storage failure"
       else either throwError pure tick
       nonces <- liftEffect (Ref.read checks)
@@ -134,7 +147,8 @@ direction scenario = do
         check safe "Accepted a wrong nonce or saved a record before the UDP reply"
       when (early || (reverse && scenario /= Dropped)) do
         result <- waitFor "Missing reverse completion" done
-        check (isRight result == (scenario == NewerPeer)) "Incorrect persistence acknowledgment on reverse TCP"
+        let acknowledged = Array.elem scenario [ NewerPeer, Unrelated, Partial ]
+        check (isRight result == acknowledged) "Incorrect persistence acknowledgment on reverse TCP"
       when (scenario == Interrupted) do
         attempted <- liftEffect (Ref.read interrupted)
         check (attempted == [ extra ]) "Callback failed before claiming the invitation"
@@ -145,27 +159,32 @@ direction scenario = do
       check (count == (if forward then 1 else 0)) "Unexpected ordinary TCP connection"
       uploads <- liftEffect (Ref.read incoming)
       writes <- liftEffect saved.writes
-      let download = scenario /= NewerCaller && scenario /= FailedSave
+      let expectedWrites
+            | scenario == Partial = [ [ extra ], [ fresh ] ]
+            | scenario == FailedTcpSave = [ [ extra ] ]
+            | failed || scenario == NewerCaller = []
+            | otherwise = [ [ fresh ] ]
           expectedUpload
             | scenario == NewerCaller = [ fresh ]
             | bidirectional = [ extra ]
             | otherwise = []
-      check (uploads == expectedUpload
-        && writes == (if download then [ [ fresh ] ] else [])) "Unexpected directional writes"
+      check (uploads == expectedUpload && writes == expectedWrites) "Unexpected directional writes"
 
--- Exercise the actual responder. A scheduled check from a known seed
--- permits a callback on the same endpoint, using exactly its probe nonce.
+-- B queues Y and knows Z from storage. A applies Y from the scheduled
+-- reply before using the matching TCP opening to recover just Z.
 responder :: Aff Unit
 responder = do
   let stale = Reconcile.empty
       change = removed "z"
+      queued = (removed "y") { revision = 1.0 }
       fresh = Reconcile.insert change stale
-      session = { local: { clusterId: "test", nodeId: "a" }, current: pure stale }
       key n = "12345678-1234-4567-89ab-00000000000" <> show n
   saved <- liftEffect (store [ change ])
+  view <- liftEffect (Ref.new stale)
   received <- liftEffect (Ref.new [])
   replies <- AVar.empty
-  let apply rows = Ref.modify_ (_ <> Array.fromFoldable rows) received
+  let session = { local: { clusterId: "test", nodeId: "a" }, current: Ref.read view }
+      apply rows = Ref.modify_ (_ <> Array.fromFoldable rows) received
       receive _ bytes _ _ = for_ (toMaybe (Wire.heartbeatCodec.decode bytes)) \msg ->
         void (Signal.tryPut msg replies)
       client port = toAffE (bindUdp { hostname: host, port, socket: { "data": mkEffectFn4 receive } })
@@ -174,29 +193,32 @@ responder = do
     let seed = { id: "a", host, port }
     withPeer ((config "b" [ seed ]) { storage = saved.storage }) \b ->
       bracket (client port) (liftEffect <<< closeUdp) \socket -> do
-        let probe source sender nonce index expected = do
+        let probe source sender nonce index changes expected = do
               let kind = Wire.Check { digest: (Merkle.summary index.tree).digest, sum: index.sum }
               bytes <- encode Wire.heartbeatCodec
-                { clusterId: "test", sender, recipient: "b", nonce, kind, changes: [] }
+                { clusterId: "test", sender, recipient: "b", nonce, kind, changes }
               void (liftEffect (send source bytes b.node.port host))
               msg <- waitFor "Missing scheduled reply" replies
               case msg.kind of
                 Wire.Checked root | msg.nonce == nonce && root.reverse == expected -> pure msg.changes
                 _ -> throwError (error "Unexpected reverse flag or probe nonce")
         -- Unknown ID, wrong source port, and equal roots all decline.
-        void (probe socket "c" (key 1) stale false)
+        void (probe socket "c" (key 1) stale [] false)
         bracket (client 0) (liftEffect <<< closeUdp) \other ->
-          void (probe other "a" (key 2) stale false)
-        void (probe socket "a" (key 3) fresh false)
+          void (probe other "a" (key 2) stale [] false)
+        void (probe socket "a" (key 3) fresh [] false)
+        liftEffect (Cluster.remove b.cluster "y")
         Tcp.withInvitation tcp b.node (key 4) \invitation -> do
-          changes <- probe socket "a" (key 4) stale true
+          changes <- probe socket "a" (key 4) stale [] true
+          check (changes == [ queued ]) "Reverse reply skipped queued gossip"
+          liftEffect (Ref.write (Reconcile.insert queued stale) view)
           complete <- Tcp.awaitReverse invitation (\incoming -> incoming.run apply)
           writes <- liftEffect (Ref.read received)
-          check (Array.null changes && complete && writes == [ change ]) "Missing implicit reverse repair"
-        -- A queued change may make TCP unnecessary once applied.
-        liftEffect (Cluster.remove b.cluster "y")
-        changes <- probe socket "a" (key 5) stale false
-        check (map _.id changes == [ "y" ]) "Scheduled reply skipped queued gossip"
+          check (complete && writes == [ change ]) "TCP did not repair just the remaining difference"
+        -- The check itself cannot authorize a new callback address.
+        let contact = { id: "c", host, port, revision: 1.0, removed: false }
+        changes <- probe socket "c" (key 5) (Reconcile.insert contact stale) [ contact ] false
+        check (Array.elem contact changes) "Skipped the probe's changes before checking the callback"
 
 -- Hold callbacks open while replaying scheduled checks. The same nonce
 -- reuses the pending callback, and a failed callback frees its slot.
@@ -248,5 +270,5 @@ verify :: Aff Unit
 verify = do
   responder
   callbacks
-  for_ [ NewerCaller, NewerPeer, EqualSum, Covered, Overtaken, Unconfirmed, LostReply
-       , Dropped, FailedSave, Interrupted ] direction
+  for_ [ NewerCaller, NewerPeer, EqualSum, Unrelated, Partial, Covered, Overtaken, Unconfirmed, LostReply
+       , Dropped, FailedSave, FailedUdpSave, FailedTcpSave, Interrupted ] direction

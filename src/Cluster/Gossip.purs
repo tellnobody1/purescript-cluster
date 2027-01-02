@@ -1,4 +1,4 @@
-module Cluster.Gossip (Queue, empty, isEmpty, enqueue, packet, maxDatagram) where
+module Cluster.Gossip (Queue, empty, enqueue, packet, maxDatagram) where
 
 import Prelude
 
@@ -21,9 +21,6 @@ newtype Queue = Queue (Array { change :: Change, sendsLeft :: Int })
 
 empty :: Queue
 empty = Queue []
-
-isEmpty :: Queue -> Boolean
-isEmpty (Queue pending) = Array.null pending
 
 -- One winning change per ID comes from the committed membership table.
 -- TCP repairs missed changes, including those displaced by a bulk update.
