@@ -3,4 +3,8 @@ sender: "a"
 recipient: "b"
 nonce: "00000000-0000-4000-8000-000000000001"
 changes { id: "b" host: "" port: 0 revision: 4294967295 removed: true }
-probe {}
+check {
+  digest: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+  sum { high: 2097152 low: 4294967295 }
+  fingerprint: "0123456789abcdefghijklmnopqrstuv"
+}

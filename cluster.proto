@@ -87,6 +87,10 @@ message RevisionSum {
 message Root {
   bytes digest = 1;
   RevisionSum sum = 2;
+  // Exactly 32 bytes. Bucket = SHA-256(length-prefixed ID)[0] & 31.
+  // Each byte XORs the first Merkle leaf digest byte for its IDs.
+  // Only guides reverse TCP after ignoring buckets sent in the reply.
+  bytes fingerprint = 3;
 }
 
 message RootReply {

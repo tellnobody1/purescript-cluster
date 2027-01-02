@@ -3,6 +3,7 @@ module Test.Cluster.Direction (verify) where
 import Prelude
 
 import Cluster as Cluster
+import Cluster.Fingerprint as Fingerprint
 import Cluster.Gossip as Gossip
 import Cluster.Merkle as Merkle
 import Cluster.Reconcile as Reconcile
@@ -33,6 +34,10 @@ data Scenario
 
 derive instance Eq Scenario
 
+rootCheck :: Reconcile.Index -> Wire.Kind
+rootCheck index = Wire.Check
+  { digest: (Merkle.summary index.tree).digest, sum: index.sum, fingerprint: index.fingerprint }
+
 waitFor :: forall a. String -> Signal.AVar a -> Aff a
 waitFor reason box = do
   result <- parOneOf [ Just <$> AVar.take box, delay (Milliseconds 2000.0) $> Nothing ]
@@ -60,8 +65,8 @@ direction scenario = do
       base = Reconcile.insert remote (Reconcile.insert shared Reconcile.empty)
       index = if partial then Reconcile.insert extra base else base
       local = { clusterId: "test", nodeId: "b" }
-      -- Partial leaves Z for TCP. Covered closes the gap, while Overtaken
-      -- puts A ahead with Y still to send in the ordinary direction.
+      -- Partial leaves Z for TCP. Force an early opening even in Covered
+      -- and Overtaken to check the caller re-evaluates after a racing reply.
       gossip
         | partial = [ extra ]
         | scenario == Unrelated = [ shared ]
@@ -176,7 +181,7 @@ responder :: Aff Unit
 responder = do
   let stale = Reconcile.empty
       change = removed "z"
-      queued = (removed "y") { revision = 1.0 }
+      queued = removed "y"
       fresh = Reconcile.insert change stale
       key n = "12345678-1234-4567-89ab-00000000000" <> show n
   saved <- liftEffect (store [ change ])
@@ -194,9 +199,8 @@ responder = do
     withPeer ((config "b" [ seed ]) { storage = saved.storage }) \b ->
       bracket (client port) (liftEffect <<< closeUdp) \socket -> do
         let probe source sender nonce index changes expected = do
-              let kind = Wire.Check { digest: (Merkle.summary index.tree).digest, sum: index.sum }
               bytes <- encode Wire.heartbeatCodec
-                { clusterId: "test", sender, recipient: "b", nonce, kind, changes }
+                { clusterId: "test", sender, recipient: "b", nonce, kind: rootCheck index, changes }
               void (liftEffect (send source bytes b.node.port host))
               msg <- waitFor "Missing scheduled reply" replies
               case msg.kind of
@@ -207,9 +211,23 @@ responder = do
         bracket (client 0) (liftEffect <<< closeUdp) \other ->
           void (probe other "a" (key 2) stale [] false)
         void (probe socket "a" (key 3) fresh [] false)
-        liftEffect (Cluster.remove b.cluster "y")
-        Tcp.withInvitation tcp b.node (key 4) \invitation -> do
-          changes <- probe socket "a" (key 4) stale [] true
+        liftEffect do
+          Cluster.join b.cluster { id: queued.id, host, port }
+          Cluster.remove b.cluster queued.id
+        -- With Z already present, the only differing bucket belongs to Y.
+        covered <- probe socket "a" (key 4) fresh [] false
+        check (covered == [ queued ]) "Declining TCP lost the covering UDP change"
+        -- A second ID in Y's bucket can also differ. A must check the
+        -- full root after the reply since masking hides both differences.
+        let sharesBucket id = Fingerprint.bucket id == Fingerprint.bucket queued.id
+            candidates = map (\n -> "other-" <> show n) (Array.range 1 512)
+        other <- maybe (throwError (error "Missing shared-bucket fixture")) pure
+          (Array.find sharesBucket candidates)
+        let masked = Reconcile.insert ((removed other) { revision = 1.0 }) fresh
+        hidden <- probe socket "a" (key 5) masked [] false
+        check (hidden == [ queued ]) "A masked bucket triggered a reverse connection"
+        Tcp.withInvitation tcp b.node (key 6) \invitation -> do
+          changes <- probe socket "a" (key 6) stale [] true
           check (changes == [ queued ]) "Reverse reply skipped queued gossip"
           liftEffect (Ref.write (Reconcile.insert queued stale) view)
           complete <- Tcp.awaitReverse invitation (\incoming -> incoming.run apply)
@@ -217,8 +235,36 @@ responder = do
           check (complete && writes == [ change ]) "TCP did not repair just the remaining difference"
         -- The check itself cannot authorize a new callback address.
         let contact = { id: "c", host, port, revision: 1.0, removed: false }
-        changes <- probe socket "c" (key 5) (Reconcile.insert contact stale) [ contact ] false
+        changes <- probe socket "c" (key 7) (Reconcile.insert contact stale) [ contact ] false
         check (Array.elem contact changes) "Skipped the probe's changes before checking the callback"
+
+-- Simulate a fingerprint collision without changing either Merkle root.
+-- The responder must decline the callback and the caller must repair
+-- the difference over a direct connection.
+collision :: Aff Unit
+collision = do
+  let change = removed "z"
+      fresh = Reconcile.insert change Reconcile.empty
+      matching = fresh { fingerprint = Reconcile.empty.fingerprint }
+      local = { clusterId: "test", nodeId: "b" }
+      ignore = const (pure unit)
+  saved <- liftEffect (store [])
+  queue <- liftEffect (Ref.new Gossip.empty)
+  callbacksStarted <- liftEffect (Ref.new 0)
+  direct <- liftEffect (Ref.new 0)
+  let prepare _ _ = pure (Just (liftEffect (Ref.modify_ (_ + 1) callbacksStarted)))
+      session = { local, current: Ref.modify_ (_ + 1) direct $> fresh }
+  bracket (Tcp.listen host 0 session ignore) (liftEffect <<< Tcp.close) \tcp -> do
+    port <- liftEffect (Tcp.port tcp)
+    let server = Udp.listen host port { local, current: pure matching } queue ignore (Just prepare)
+        opts = (config "a" [ { id: "b", host, port } ]) { storage = saved.storage }
+    bracket server (liftEffect <<< Udp.close) \_ -> withPeer opts \a -> do
+      Cluster.gossip a.cluster
+      reversed <- liftEffect (Ref.read callbacksStarted)
+      calls <- liftEffect (Ref.read direct)
+      writes <- liftEffect saved.writes
+      check (reversed == 0 && calls == 1 && writes == [ [ change ] ])
+        "Matching fingerprints suppressed full-root repair or caused a reverse dial"
 
 -- Hold callbacks open while replaying scheduled checks. The same nonce
 -- reuses the pending callback, and a failed callback frees its slot.
@@ -226,9 +272,11 @@ callbacks :: Aff Unit
 callbacks = do
   gate <- AVar.empty
   starts <- liftEffect (Ref.new 0)
-  queue <- liftEffect (Ref.new Gossip.empty)
+  let shared = removed "y"
+      caller = Reconcile.insert shared Reconcile.empty
+  queue <- liftEffect (Ref.new (Gossip.enqueue [ shared ] Gossip.empty))
   replies <- AVar.empty
-  let view = Reconcile.insert (removed "z") Reconcile.empty
+  let view = Reconcile.insert (removed "z") caller
       session = { local: { clusterId: "test", nodeId: "b" }, current: pure view }
       prepare _ _ = pure $ Just do
         liftEffect (Ref.modify_ (_ + 1) starts)
@@ -238,7 +286,7 @@ callbacks = do
         void (Signal.tryPut msg replies)
       client = bindUdp { hostname: host, port: 0, socket: { "data": mkEffectFn4 receive } }
       ignore = const (pure unit)
-      root = Wire.Check { digest: (Merkle.summary Merkle.empty).digest, sum: Reconcile.empty.sum }
+      root = rootCheck caller
   bracket (Tcp.listen host 0 session ignore) (liftEffect <<< Tcp.close) \tcp -> do
     port <- liftEffect (Tcp.port tcp)
     let server = Udp.listen host port session queue ignore (Just prepare)
@@ -256,6 +304,7 @@ callbacks = do
                 _ -> throwError (error "Incorrect handling of concurrent invitations")
         first <- liftEffect Udp.newNonce
         second <- liftEffect Udp.newNonce
+        -- Repeating Y in the reply cannot cover Z's different bucket.
         probe 1 first true
         probe 1 first true
         probe 1 second false
@@ -269,6 +318,7 @@ callbacks = do
 verify :: Aff Unit
 verify = do
   responder
+  collision
   callbacks
   for_ [ NewerCaller, NewerPeer, EqualSum, Unrelated, Partial, Covered, Overtaken, Unconfirmed, LostReply
        , Dropped, FailedSave, FailedUdpSave, FailedTcpSave, Interrupted ] direction

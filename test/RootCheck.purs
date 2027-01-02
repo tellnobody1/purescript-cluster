@@ -47,7 +47,7 @@ schedule = do
       initial = Reconcile.insert first Reconcile.empty
       complete = Reconcile.insert missing initial
       digest view = (Merkle.summary view.tree).digest
-      probe view = Wire.Check { digest: digest view, sum: view.sum }
+      probe view = Wire.Check { digest: digest view, sum: view.sum, fingerprint: view.fingerprint }
   probes <- liftEffect (Ref.new [])
   handshakes <- liftEffect (Ref.new [])
   index <- liftEffect (Ref.new initial)

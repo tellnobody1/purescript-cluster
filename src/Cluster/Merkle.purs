@@ -1,5 +1,6 @@
 module Cluster.Merkle
-  ( Tree, Summary, empty, insert, excluding, summary, children, entry, leaf, edge, valid, verify
+  ( Tree, Summary, empty, insert, insertTracked, excluding, summary, children, entry, leaf, edge
+  , sha256, valid, verify
   , Builder, start, appendEntry, finish
   ) where
 
@@ -90,24 +91,31 @@ commonPrefix a b = String.take (go 0) a
 -- The caller has already normalized the winning record. Removal is an
 -- ordinary leaf replacement, so the tree never needs a deletion pass.
 insert :: Change -> Tree -> Tree
-insert change = go
+insert change = _.tree <<< insertTracked change
+
+-- Expose the two leaf digests from the same path update. This lets the
+-- membership fingerprint replace an entry without hashing either row again.
+insertTracked :: Change -> Tree -> { tree :: Tree, previous :: Maybe Summary, current :: Summary }
+insertTracked change = go
   where
-  fresh = node (leaf change) (Leaf change)
-  go (Tree _ _ Empty) = fresh
-  go (Tree info _ (Leaf _)) | info.prefix == change.id = fresh
+  current = leaf change
+  fresh = node current (Leaf change)
+  added = { tree: fresh, previous: Nothing, current }
+  go (Tree _ _ Empty) = added
+  go (Tree info _ (Leaf _)) | info.prefix == change.id = added { previous = Just info }
   go (Tree info _ (Branch nodes))
     | String.take (String.length info.prefix) change.id == info.prefix =
         let key = edge info.prefix change.id
             keyOf child = edge info.prefix (summary child).prefix
             { init, rest } = Array.span (\child -> keyOf child < key) nodes
-            suffix = case Array.uncons rest of
-              Just { head, tail } | keyOf head == key -> Array.cons (go head) tail
-              _ -> Array.cons fresh rest
-        in branch info.prefix (init <> suffix)
+            rebuild child tail = child { tree = branch info.prefix (init <> Array.cons child.tree tail) }
+        in case Array.uncons rest of
+             Just { head, tail } | keyOf head == key -> rebuild (go head) tail
+             _ -> rebuild added rest
   go old =
     let prefix = (summary old).prefix
         nodes = if change.id < prefix then [ fresh, old ] else [ old, fresh ]
-    in branch (commonPrefix prefix change.id) nodes
+    in added { tree = branch (commonPrefix prefix change.id) nodes }
 
 -- Verify a peer missing one ID by rehashing only its path. Collapse
 -- single-child branches as in construction. Never delete a stored row.

@@ -108,11 +108,12 @@ The first tick with a peer requests a Merkle root. Until a check succeeds,
 the node retries after one to four active ticks, chosen at random. After a
 matching root or a successful TCP exchange, checks run every 30 active ticks.
 
-- On an **ordinary tick**, neither datagram carries a digest or revision sum.
+- An **ordinary tick** carries only the probe, acknowledgment and gossip.
 - On a **scheduled tick**, each side sends its 32-byte SHA-256 Merkle root
-  and the sum of its membership revisions. The responder applies the probe's
-  changes before replying. The caller applies the reply's changes before
-  comparing roots. Matching roots complete the check without further repair.
+  and the sum of its membership revisions. Only the request includes a
+  32-byte membership fingerprint. The responder applies the probe's changes
+  before replying. The caller applies the reply's changes before comparing
+  roots. Matching roots complete the check without further repair.
 - If no valid acknowledgment arrives, the caller retries once after 350 ms
   and waits another 350 ms before marking the peer unreachable. On a scheduled
   tick it then tries TCP. TCP success alone cannot mark the peer reachable.
@@ -148,11 +149,26 @@ Two unsigned 32-bit words keep the sum exact above 2⁵³. The sum only predicts
 direction. Equal sums can hide conflicting records, and both peers can have
 updates. Only matching full roots let peers skip repair.
 
-Each scheduled check's nonce doubles as an invitation to open TCP back to
-the caller. When the responder has a larger sum and a different root, it
-can set `reverse = true` and include queued gossip in the same UDP reply.
-It starts TCP as soon as it queues the reply. Without packet loss, either
-direction uses two UDP datagrams.
+The fingerprint helps the responder decide whether its UDP reply can close
+the gap. Each byte represents one of 32 buckets. To select a bucket, take
+the low five bits of the first SHA-256 byte of the length-prefixed member
+ID, encoded as a Protobuf string without a field tag. XOR the first byte
+of each member's Merkle leaf digest into its bucket. Replacing a record
+XORs out the old contribution and XORs in the new one in the same bucket.
+This includes removals and changes that keep the same revision.
+
+The responder selects the changes that fit in its 1,200-byte reply. It
+ignores the buckets of those IDs when comparing fingerprints. A difference
+in any other bucket must survive the reply. If the responder is ahead in
+revision sum and the roots differ, this remaining difference lets it set
+`reverse = true` and open TCP using the check nonce. Records left in the
+queue for a later datagram do not mask a bucket.
+
+If all remaining bytes match, the responder leaves the decision to the
+caller. When gossip resolves everything, neither peer opens TCP. Two IDs
+can share a bucket and different records can produce the same fingerprint.
+If the full roots still differ, the caller opens TCP directly. Without
+packet loss, either direction uses two UDP datagrams.
 
 The caller's ID, source address and port must match a current membership
 or seed contact. If the check itself adds or replaces the caller's record,
@@ -165,9 +181,8 @@ matching TCP opening if it arrives first. It saves winning changes from
 the UDP reply before comparing the full SHA-256 roots and revision sums
 again.
 
-- If gossip closes the gap, the caller discards the speculative opening.
-  This can cost a TCP connection and one opening frame. No record is saved
-  twice and no TCP acknowledgment is sent for an unused opening.
+- If a concurrent update closes the gap, the caller discards any pending
+  opening without acknowledging it.
 - If the responder is still ahead and confirmed the reverse connection,
   the caller processes the opening against the updated membership. When
   XOR reconciliation recovers the remaining change, the caller verifies
@@ -341,8 +356,9 @@ nodes share a database, key records by `(clusterId, localNodeId, change.id)`.
   any write fails. The library publishes and gossips changes only after
   `save` succeeds. A failed inbound write aborts the exchange.
 
-Startup builds the membership map, contact map, Merkle tree, revision sum
-and XOR buckets in one pass without buffering a separate array of records.
+Startup builds the membership map, contact map, Merkle tree, revision sum,
+UDP fingerprint and TCP XOR buckets in one pass without buffering a
+separate array of records.
 
 Each `Cluster.Change` contains `id`, `host`, `port`, `revision` and `removed`.
 Persist a removal as a record with `removed = true`, an empty host and port

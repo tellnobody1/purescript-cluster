@@ -30,6 +30,7 @@ import Proto.Message (Message, encode)
 import Proto.Uint8Array (Uint8Array)
 import Proto.Uint8Array as Bytes
 import Test.Cluster.Direction as Direction
+import Test.Cluster.Fingerprint as Fingerprint
 import Test.Cluster.Gossip as Gossip
 import Test.Cluster.Loopback as Loopback
 import Test.Cluster.Pipeline as Pipeline
@@ -179,28 +180,36 @@ wire response branches heartbeat rootAck = do
   let probe = { clusterId: "test", sender: "a", recipient: "b", nonce: "00000000-0000-4000-8000-000000000001"
               , kind: Wire.Probe, changes: [ b ] }
       sum = { high: 2097152.0, low: 4294967295.0 }
+      fingerprint = Bytes.fromArray (Array.range 48 57 <> Array.range 97 118)
+      scheduled = Wire.Check { digest: digest 65, sum, fingerprint }
       checked reverse = Wire.Checked { digest: digest 65, sum, reverse }
-  fixture Wire.heartbeatCodec probe heartbeat
+  fixture Wire.heartbeatCodec (probe { kind = scheduled }) heartbeat
   fixture Wire.heartbeatCodec
     (probe { sender = "b", recipient = "a", kind = checked true, changes = [ a ] }) rootAck
-  for_ [ Wire.Ack, Wire.Check { digest: digest 65, sum }, checked false ] \kind -> do
+  for_ [ Wire.Probe, Wire.Ack, checked false ] \kind -> do
     let msg = probe { kind = kind, changes = [] }
     bytes <- encode Wire.heartbeatCodec msg
     check (toMaybe (Wire.heartbeatCodec.decode bytes) == Just msg) "Lost a heartbeat kind"
-  -- Replace the trailing empty probe with invalid or ambiguous control fields.
-  let partial = Bytes.slice heartbeat 0 (Bytes.length heartbeat - 2)
+  -- A malformed check must be rejected before any gossip can be applied.
+  plain <- encode Wire.heartbeatCodec probe
+  let partial = Bytes.slice plain 0 (Bytes.length plain - 2)
       invalid fields = check (toMaybe (Wire.heartbeatCodec.decode (Bytes.concatAll (Array.cons partial fields))) == Nothing)
         "Accepted a malformed heartbeat"
       rootDigest = nested 10 (digest 65)
       words = nested 18 <<< Bytes.fromArray
       bothWords = words [ 8, 0, 16, 0 ]
+      fingerprintField = nested 26 fingerprint
       direct = Bytes.fromArray [ 24, 0 ]
+  fixture Wire.heartbeatCodec probe (Bytes.concatAll [ partial, Bytes.fromArray [ 66, 0 ] ])
   invalid []
   for_ [ [ 66, 0, 74, 0 ], [ 34, 0, 66, 0 ], [ 48, 0 ], [ 58, 0 ] ] \raw ->
     invalid [ Bytes.fromArray raw ]
   for_ [ [ 8, 0 ], [ 16, 0 ], [ 8, 0, 16, 0, 8, 1 ], [ 8, 0, 16, 0, 16, 1 ]
        , [ 8, 0, 16, 128, 128, 128, 128, 16 ] ] \raw ->
-    invalid [ nested 50 (Bytes.concatAll [ rootDigest, words raw ]) ]
+    invalid [ nested 50 (Bytes.concatAll [ rootDigest, words raw, fingerprintField ]) ]
+  for_ [ [], [ fingerprintField, fingerprintField ], [ nested 26 (vector 0) ], [ nested 26 (vector 31) ]
+       , [ nested 26 (vector 33) ] ] \fields ->
+    invalid [ nested 50 (Bytes.concatAll ([ rootDigest, bothWords ] <> fields)) ]
   for_ [ [ rootDigest, bothWords ], [ rootDigest, direct ]
        , [ rootDigest, bothWords, direct, direct ]
        , [ rootDigest, bothWords, Bytes.fromArray [ 24, 2 ] ] ] \fields ->
@@ -382,6 +391,7 @@ verify response branches heartbeat rootAck = fromAff do
   Tcp.verify
   Pipeline.verify
   RootCheck.verify
+  Fingerprint.verify
   Direction.verify
   Loopback.verify
   liftEffect $ log "Cluster passed Protobuf, convergence, persistence, UDP gossip and Merkle TCP checks"

@@ -2,6 +2,7 @@ module Cluster.Udp (Listener, Callback, listen, close, newNonce, probe) where
 
 import Prelude
 
+import Cluster.Fingerprint as Fingerprint
 import Cluster.Gossip as Gossip
 import Cluster.Membership (Membership, Node, fromChanges, sameHost, validId)
 import Cluster.Merkle as Merkle
@@ -13,7 +14,7 @@ import Control.Promise (Promise, toAffE)
 import Data.Foldable (for_)
 import Data.Map (Map)
 import Data.Map as Map
-import Data.Maybe (Maybe(..), isJust)
+import Data.Maybe (Maybe(..), isJust, maybe)
 import Data.Nullable (toMaybe)
 import Data.String.CodeUnits as String
 import Effect (Effect)
@@ -46,23 +47,29 @@ type Context =
   }
 newtype Listener = Listener { socket :: Socket, context :: Context }
 
-transmit :: Context -> Socket -> Node -> String -> Kind -> Effect Boolean
-transmit ctx socket peer nonce kind = do
+preparePacket :: Context -> Node -> String -> Kind -> Effect (Maybe Gossip.Packet)
+preparePacket ctx peer nonce kind = do
   let { clusterId, nodeId } = ctx.session.local
       header = { clusterId, sender: nodeId, recipient: peer.id, nonce, kind, changes: [] }
-  queue <- Ref.read ctx.queue
-  case Gossip.packet header queue of
-    Nothing -> pure false
-    Just packet -> do
-      sent <- send socket packet.bytes peer.port peer.host
-      when sent (Ref.write packet.remaining ctx.queue)
+  Gossip.packet header <$> Ref.read ctx.queue
+
+sendPacket :: Context -> Socket -> Node -> Gossip.Packet -> Effect Boolean
+sendPacket ctx socket peer { message, remaining } =
+  case toMaybe (heartbeatCodec.encode message) of
+    Just bytes | Bytes.length bytes <= Gossip.maxDatagram -> do
+      sent <- send socket bytes peer.port peer.host
+      when sent (Ref.write remaining ctx.queue)
       pure sent
+    _ -> pure false
+
+transmit :: Context -> Socket -> Node -> String -> Kind -> Effect Boolean
+transmit ctx socket peer nonce kind =
+  preparePacket ctx peer nonce kind >>= maybe (pure false) (sendPacket ctx socket peer)
 
 validNonce :: String -> Boolean
 validNonce nonce = String.length nonce == 36 && validId nonce
 
--- Start TCP after queueing the reply, even when it carries gossip. The
--- caller can discard the opening if those changes close the gap.
+-- Start TCP only after the reverse announcement has been queued.
 respond :: Context -> Node -> String -> (Boolean -> Effect Boolean) -> Effect Unit
 respond ctx peer nonce reply = do
   running <- Ref.read ctx.running
@@ -104,9 +111,16 @@ receive ctx merge socket bytes port host = when (Bytes.length bytes <= Gossip.ma
             -- A check cannot introduce or replace its own callback target.
             stable = not (Map.member peer.id incoming)
               || Map.lookup peer.id before.table == Map.lookup peer.id index.table
-            checked reverse = reply (Checked { digest, sum: index.sum, reverse })
-        if newer && digest /= remote.digest && stable then respond ctx peer msg.nonce checked
-        else void (checked false)
+            checked reverse = Checked { digest, sum: index.sum, reverse }
+        plan <- preparePacket ctx peer msg.nonce (checked false)
+        for_ plan \packet -> do
+          let changes = packet.message.changes
+              dispatch reverse = sendPacket ctx socket peer
+                (packet { message = packet.message { kind = checked reverse } })
+          if newer && digest /= remote.digest && stable
+            && Fingerprint.differsOutside index.fingerprint remote.fingerprint changes
+            then respond ctx peer msg.nonce dispatch
+            else void (dispatch false)
       Checked root | Bytes.length root.digest == 32 -> accept incoming (Just root)
       _ -> pure unit
   where
@@ -142,7 +156,8 @@ probe (Listener { socket, context }) peer requestRoot nonce = do
       ping sent = do
         kind <- if requestRoot then do
           index <- liftEffect context.session.current
-          pure (Check { digest: (Merkle.summary index.tree).digest, sum: index.sum })
+          pure (Check
+            { digest: (Merkle.summary index.tree).digest, sum: index.sum, fingerprint: index.fingerprint })
           else pure Probe
         queued <- liftEffect $ catchException (const (pure false)) (transmit context socket peer nonce kind)
         ack <- parOneOf [ Just <$> AVar.read reply, delay (Milliseconds 350.0) $> Nothing ]

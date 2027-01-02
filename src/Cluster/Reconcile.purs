@@ -4,6 +4,7 @@ module Cluster.Reconcile
 
 import Prelude
 
+import Cluster.Fingerprint as Fingerprint
 import Cluster.Membership (Change, Membership, Update, insertUnique, normalizeChange)
 import Cluster.Merkle (Summary, Tree)
 import Cluster.Merkle as Merkle
@@ -28,7 +29,9 @@ import Proto.Uint8Array as Bytes
 -- cannot fit the fixed width.
 type Bucket = Array Int
 type Index =
-  { table :: Membership, tree :: Tree, buckets :: Maybe (Array Bucket), sum :: RevisionSum.Sum }
+  { table :: Membership, tree :: Tree, buckets :: Maybe (Array Bucket)
+  , sum :: RevisionSum.Sum, fingerprint :: Uint8Array
+  }
 
 blank :: Bucket
 blank = Array.replicate Wire.bucketWidth 0
@@ -38,6 +41,7 @@ empty =
   { table: Map.empty, tree: Merkle.empty
   , buckets: Just (Array.replicate Wire.bucketCount blank)
   , sum: RevisionSum.zero
+  , fingerprint: Fingerprint.empty
   }
 
 -- Reduce the unsigned revision before converting it to a signed Int.
@@ -68,10 +72,12 @@ changeBucket row buckets = do
 restore :: Change -> Index -> Maybe { entry :: Change, index :: Index }
 restore raw old = do
   { entry, table } <- insertUnique old.table raw
-  let index =
-        { table, tree: Merkle.insert entry old.tree
+  let inserted = Merkle.insertTracked entry old.tree
+      index =
+        { table, tree: inserted.tree
         , buckets: old.buckets >>= changeBucket entry
         , sum: RevisionSum.add entry.revision old.sum
+        , fingerprint: Fingerprint.update inserted.current inserted.previous old.fingerprint
         }
   pure { entry, index }
 
@@ -81,14 +87,16 @@ update { table, changes } old = foldl replace (old { table = table }) changes
   where
   replace index row =
     let prior = Map.lookup row.id old.table
+        inserted = Merkle.insertTracked row index.tree
         delta = row.revision - maybe 0.0 _.revision prior
         without = case prior of
           Nothing -> index.buckets
           Just previous -> index.buckets >>= changeBucket previous
     in index
-         { tree = Merkle.insert row index.tree
+         { tree = inserted.tree
          , buckets = without >>= changeBucket row
          , sum = RevisionSum.add delta index.sum
+         , fingerprint = Fingerprint.update inserted.current inserted.previous index.fingerprint
          }
 
 insert :: Change -> Index -> Index

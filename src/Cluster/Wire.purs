@@ -6,6 +6,7 @@ module Cluster.Wire
 
 import Prelude
 
+import Cluster.Fingerprint as Fingerprint
 import Cluster.Membership (Change)
 import Cluster.Merkle (Summary)
 import Cluster.RevisionSum (Sum)
@@ -41,7 +42,7 @@ emptyFrame =
   , buckets: Bytes.fromArray [], reconciled: false
   }
 
-type Root = { digest :: Uint8Array, sum :: Sum }
+type Root = { digest :: Uint8Array, sum :: Sum, fingerprint :: Uint8Array }
 type RootReply = { digest :: Uint8Array, sum :: Sum, reverse :: Boolean }
 
 data Kind = Probe | Ack | Check Root | Checked RootReply
@@ -194,9 +195,14 @@ sumCodec = message $
 
 rootCodec :: Message Root
 rootCodec = message $
-  (\digest sum -> { digest, sum })
+  (\digest sum fingerprint -> { digest, sum, fingerprint })
     <$> field "digest" _.digest (exactlyOnce 1 byteString)
     <*> field "sum" _.sum (exactlyOnce 2 sumCodec)
+    <*> field "fingerprint" _.fingerprint (exactlyOnce 3 (byteString { read = readFingerprint }))
+  where
+  readFingerprint bytes start = do
+    parsed <- byteString.read bytes start
+    if Bytes.length parsed.val == Fingerprint.size then Right parsed else Left ""
 
 rootReplyCodec :: Message RootReply
 rootReplyCodec = message $
